@@ -16,7 +16,7 @@ export async function connectToMongoDB() {
 }
 
 
-export const db = client.db('BeshedawDB');
+export const db = client.db('Bechedaw');
 
 // Call this only when your application terminates
 export async function disconnectFromMongoDB() {
