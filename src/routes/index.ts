@@ -1,11 +1,9 @@
 import { Router } from "express";
-import { userRouter } from "../modules/user/user.routes.ts";
-import { sellerRouter } from "../modules/seller/seller.routes.ts";
+import { adminRouter } from "./admin.ts";
 
 
 const router = Router();
 
-router.use('/user', userRouter);
-router.use('/seller', sellerRouter);
+router.use('/admin', adminRouter);
 
 export default router;

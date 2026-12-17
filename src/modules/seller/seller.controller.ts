@@ -1,48 +1,55 @@
-import type { Request, Response } from 'express';
+import { handle, ServiceError } from "../../lib/admin-helpers.ts";
 import {
   applySellerAction,
-  getSellerDetails,
+  getApplication,
+  getSeller,
+  getSellerListings,
+  getSellerSales,
   listSellers,
-  ServiceError,
   type SellerAction,
-} from './seller.service.ts';
+} from "./seller.service.ts";
 
-function fail(res: Response, error: unknown, fallback: string) {
-  if (error instanceof ServiceError) {
-    return res.status(error.status).json({ error: error.message });
-  }
-  console.error(fallback, error);
-  return res.status(500).json({ error: fallback });
-}
+const id = (req: { params: { id?: string | string[] } }) =>
+  String(req.params.id);
 
-/** GET /api/v1/seller */
-export async function listSellersHandler(_req: Request, res: Response) {
-  try {
-    const sellers = await listSellers();
-    res.status(200).json({ count: sellers.length, sellers });
-  } catch (error) {
-    fail(res, error, 'Could not load sellers.');
-  }
-}
+/** GET /api/admin/sellers */
+export const listSellersHandler = handle("Could not load sellers.", (req) =>
+  listSellers(req.query),
+);
 
-/** GET /api/v1/seller/:id */
-export async function getSellerHandler(req: Request, res: Response) {
-  try {
-    res.status(200).json(await getSellerDetails(String(req.params.id)));
-  } catch (error) {
-    fail(res, error, 'Could not load seller details.');
-  }
-}
+/** GET /api/admin/sellers/:id */
+export const getSellerHandler = handle("Could not load this seller.", (req) =>
+  getSeller(id(req)),
+);
 
-/** PATCH /api/v1/seller/:id/(approve|reject|suspend|ban|reactivate) */
-export function sellerActionHandler(action: SellerAction) {
-  return async (req: Request, res: Response) => {
-    try {
-      const reason = typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 500) : undefined;
-      const seller = await applySellerAction(String(req.params.id), action, reason);
-      res.status(200).json({ seller });
-    } catch (error) {
-      fail(res, error, `Could not ${action} this seller.`);
+/** GET /api/admin/sellers/:id/application */
+export const getApplicationHandler = handle(
+  "Could not load the application.",
+  (req) => getApplication(id(req)),
+);
+
+/** GET /api/admin/sellers/:id/listings */
+export const getListingsHandler = handle("Could not load listings.", (req) =>
+  getSellerListings(id(req), req.query),
+);
+
+/** GET /api/admin/sellers/:id/sales */
+export const getSalesHandler = handle("Could not load sales.", (req) =>
+  getSellerSales(id(req), req.query),
+);
+
+/** PATCH /api/admin/sellers/:id/(approve|reject|suspend|reactivate|ban|unban) */
+export const sellerActionHandler = (action: SellerAction) =>
+  handle(`Could not ${action} this seller.`, async (req) => {
+    const reason: unknown = req.body?.reason;
+    if (
+      reason !== undefined &&
+      (typeof reason !== "string" || reason.length > 500)
+    ) {
+      throw new ServiceError(
+        '"reason" must be text of at most 500 characters.',
+        400,
+      );
     }
-  };
-}
+    return { seller: await applySellerAction(id(req), action, reason) };
+  });

@@ -5,14 +5,19 @@ import router from './routes/index.ts';
 
 const app: Express = express();
 
-
 app.use(express.json());
-app.use(cors({ origin: process.env.CLIENT_URL }));
+app.use(
+  cors({
+    origin: process.env.CLIENT_URL ?? 'http://localhost:3000',
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  }),
+);
 
-app.use('/api/v1', router);
+app.use('/api', router);
 
 app.get('/', (req: Request, res: Response) => {
-  res.send('Hello Rail Buddy!');
+  res.send('Bechedaw API is running');
 });
 
 export default app;

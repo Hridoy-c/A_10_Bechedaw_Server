@@ -1,39 +1,132 @@
+import type { Request } from 'express';
+import type { Document, WithId } from 'mongodb';
 import { db } from '../../config/db.ts';
+import {
+  getPage,
+  oneOf,
+  ownerFilter,
+  pageMeta,
+  searchFilter,
+  ServiceError,
+  str,
+  toObjectId,
+} from '../../lib/admin-helpers.ts';
 
-/**
- * Reads users from the "user" collection created by Better Auth.
- * Only safe profile fields are returned — no passwords, tokens or secrets.
- */
-export async function getAllUsers() {
-  const users = await db
-    .collection('user')
-    .find(
-      {},
-      {
-        projection: {
-          name: 1,
-          email: 1,
-          image: 1,
-          emailVerified: 1,
-          role: 1,
-          sellerStatus: 1,
-          createdAt: 1,
-          updatedAt: 1,
-        },
-      },
-    )
-    .sort({ createdAt: -1 })
-    .toArray();
+const ROLES = ['user', 'seller', 'admin'] as const;
+const STATUSES = ['active', 'banned'] as const;
 
-  return users.map((user) => ({
-    id: String(user._id),
-    name: user.name ?? '',
-    email: user.email ?? '',
-    image: user.image ?? null,
-    emailVerified: user.emailVerified ?? false,
-    role: user.role ?? 'user',
-    sellerStatus: user.sellerStatus ?? 'none',
-    createdAt: user.createdAt ?? null,
-    updatedAt: user.updatedAt ?? null,
-  }));
+const users = () => db.collection('user');
+
+// Safe fields only: never passwords, tokens or sessions.
+const USER_FIELDS = {
+  name: 1,
+  email: 1,
+  image: 1,
+  phone: 1,
+  address: 1,
+  emailVerified: 1,
+  role: 1,
+  sellerStatus: 1,
+  banned: 1,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+function toUser(doc: WithId<Document>) {
+  return {
+    id: String(doc._id),
+    name: doc.name ?? '',
+    email: doc.email ?? '',
+    image: doc.image ?? null,
+    phone: doc.phone ?? null,
+    address: doc.address ?? null,
+    emailVerified: doc.emailVerified ?? false,
+    role: doc.role ?? 'user',
+    sellerStatus: doc.sellerStatus ?? 'none',
+    banned: Boolean(doc.banned),
+    createdAt: doc.createdAt ?? null,
+    updatedAt: doc.updatedAt ?? null,
+  };
+}
+
+async function findUser(id: string) {
+  const doc = await users().findOne({ _id: toObjectId(id) }, { projection: USER_FIELDS });
+  if (!doc) throw new ServiceError('User not found.', 404);
+  return doc;
+}
+
+/* --------------------------------- reads --------------------------------- */
+
+/** ?search=&role=user|seller|admin&status=active|banned&page=&limit= */
+export async function listUsers(query: Request['query']) {
+  const { page, limit, skip } = getPage(query);
+  const role = oneOf(query.role, ROLES, 'role');
+  const status = oneOf(query.status, STATUSES, 'status');
+
+  const filter: Document = searchFilter(str(query.search), ['name', 'email', 'businessName']);
+  if (role) filter.role = role === 'user' ? { $in: ['user', null] } : role; // null also matches a missing role
+  if (status) filter.banned = status === 'banned' ? true : { $ne: true };
+
+  const [docs, total] = await Promise.all([
+    users().find(filter, { projection: USER_FIELDS }).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+    users().countDocuments(filter),
+  ]);
+
+  return { data: docs.map(toUser), ...pageMeta(total, page, limit) };
+}
+
+export async function getUser(id: string) {
+  return { user: toUser(await findUser(id)) };
+}
+
+/** Orders placed by this user. Assumes the buyer is stored in `userId` (or `buyerId`). */
+export async function getUserOrders(id: string, query: Request['query']) {
+  await findUser(id);
+  const { page, limit, skip } = getPage(query);
+  const match = ownerFilter(id, ['userId', 'buyerId']);
+
+  const [docs, total] = await Promise.all([
+    db.collection('order').find(match).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+    db.collection('order').countDocuments(match),
+  ]);
+
+  return {
+    data: docs.map((o) => ({
+      id: String(o._id),
+      title: o.title ?? o.listingTitle ?? 'Order',
+      total: Number(o.total ?? o.amount ?? 0),
+      status: String(o.status ?? 'pending'),
+      createdAt: o.createdAt ?? null,
+    })),
+    ...pageMeta(total, page, limit),
+  };
+}
+
+/* -------------------------------- actions -------------------------------- */
+// These only flip flags, so orders, reviews and transactions are never touched.
+
+async function update(doc: WithId<Document>, patch: Document) {
+  await users().updateOne({ _id: doc._id }, { $set: { ...patch, updatedAt: new Date() } });
+  return { user: toUser(await findUser(String(doc._id))) };
+}
+
+export async function banUser(id: string) {
+  const doc = await findUser(id);
+  if (doc.role === 'admin') throw new ServiceError("Admins can't be banned.", 403);
+  if (doc.banned) throw new ServiceError('This user is already banned.', 409);
+  return update(doc, { banned: true });
+}
+
+export async function unbanUser(id: string) {
+  const doc = await findUser(id);
+  if (!doc.banned) throw new ServiceError('This user is not banned.', 409);
+  return update(doc, { banned: false });
+}
+
+export async function promoteUser(id: string) {
+  const doc = await findUser(id);
+  if (doc.banned) throw new ServiceError('Unban this user before promoting them.', 409);
+  if ((doc.role ?? 'user') !== 'user') throw new ServiceError('Only regular users can be promoted to seller.', 409);
+  // An admin promotion counts as approved; applications are still reviewed under /sellers.
+  return update(doc, { role: 'seller', sellerStatus: 'approved' });
 }
