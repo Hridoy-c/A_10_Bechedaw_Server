@@ -20,10 +20,13 @@ export function fail(res: Response, error: unknown, fallback: string) {
 }
 
 /** Wraps a service call: 200 + JSON on success, proper error response on failure. */
-export function handle(fallback: string, fn: (req: Request) => Promise<unknown>) {
+export function handle(
+  fallback: string,
+  fn: (req: Request, res: Response) => Promise<unknown>,
+) {
   return async (req: Request, res: Response) => {
     try {
-      res.status(200).json(await fn(req));
+      res.status(200).json(await fn(req, res));
     } catch (error) {
       fail(res, error, fallback);
     }

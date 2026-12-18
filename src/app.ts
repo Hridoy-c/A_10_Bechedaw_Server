@@ -5,7 +5,8 @@ import router from './routes/index.ts';
 
 const app: Express = express();
 
-app.use(express.json());
+// Base64 product images are uploaded through JSON, so the default 100kb limit is too small.
+app.use(express.json({ limit: '20mb' }));
 app.use(
   cors({
     origin: process.env.CLIENT_URL ?? 'http://localhost:3000',

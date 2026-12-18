@@ -1,7 +1,21 @@
 import { handle } from '../../lib/admin-helpers.ts';
-import { banUser, getUser, getUserOrders, listUsers, promoteUser, unbanUser } from './user.service.ts';
+import { getAuthenticatedUser } from '../../middleware/require-auth.ts';
+import {
+  banUser,
+  getMe,
+  getUser,
+  getUserOrders,
+  listUsers,
+  promoteUser,
+  unbanUser,
+  updateMe,
+} from './user.service.ts';
 
 const id = (req: { params: { id?: string | string[] } }) => String(req.params.id);
+const body = (req: { body?: unknown }) =>
+  req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+    ? (req.body as Record<string, unknown>)
+    : {};
 
 /** GET /api/admin/users */
 export const listUsersHandler = handle('Could not load users.', (req) => listUsers(req.query));
@@ -20,3 +34,13 @@ export const unbanUserHandler = handle('Could not unban this user.', (req) => un
 
 /** PATCH /api/admin/users/:id/promote */
 export const promoteUserHandler = handle('Could not promote this user.', (req) => promoteUser(id(req)));
+
+/** GET /api/users/me */
+export const getMeHandler = handle('Could not load your profile.', (_req, res) =>
+  getMe(getAuthenticatedUser(res).id),
+);
+
+/** PATCH /api/users/me */
+export const patchMeHandler = handle('Could not update your profile.', (req, res) =>
+  updateMe(getAuthenticatedUser(res).id, body(req)),
+);

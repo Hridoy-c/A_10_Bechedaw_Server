@@ -11,6 +11,7 @@ import {
   str,
   toObjectId,
 } from '../../lib/admin-helpers.ts';
+import { normalizeImage } from '../../lib/image-upload.ts';
 
 const ROLES = ['user', 'seller', 'admin'] as const;
 const STATUSES = ['active', 'banned'] as const;
@@ -24,6 +25,8 @@ const USER_FIELDS = {
   image: 1,
   phone: 1,
   address: 1,
+  businessName: 1,
+  businessDescription: 1,
   emailVerified: 1,
   role: 1,
   sellerStatus: 1,
@@ -40,6 +43,8 @@ function toUser(doc: WithId<Document>) {
     image: doc.image ?? null,
     phone: doc.phone ?? null,
     address: doc.address ?? null,
+    businessName: doc.businessName ?? null,
+    businessDescription: doc.businessDescription ?? null,
     emailVerified: doc.emailVerified ?? false,
     role: doc.role ?? 'user',
     sellerStatus: doc.sellerStatus ?? 'none',
@@ -100,6 +105,68 @@ export async function getUserOrders(id: string, query: Request['query']) {
     })),
     ...pageMeta(total, page, limit),
   };
+}
+
+/* ----------------------------- current profile ----------------------------- */
+
+function optionalProfileText(value: unknown, name: string, max: number) {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+
+  const text = str(value);
+  if (!text) return null;
+  if (text.length > max) {
+    throw new ServiceError(`"${name}" must be at most ${max} characters.`, 400);
+  }
+  return text;
+}
+
+export async function getMe(userId: string) {
+  return { user: toUser(await findUser(userId)) };
+}
+
+/** Only whitelisted profile fields are accepted; role, sellerStatus and email are ignored. */
+export async function updateMe(userId: string, body: Record<string, unknown>) {
+  await findUser(userId);
+  const patch: Document = {};
+
+  if (body.name !== undefined) {
+    const name = str(body.name);
+    if (!name) throw new ServiceError('Name is required.', 400);
+    if (name.length > 80) throw new ServiceError('Name must be at most 80 characters.', 400);
+    patch.name = name;
+  }
+
+  if (body.image !== undefined) {
+    patch.image = await normalizeImage(body.image, 'profile-image');
+  }
+
+  const phone = optionalProfileText(body.phone, 'phone', 30);
+  if (phone !== undefined) patch.phone = phone;
+
+  const address = optionalProfileText(body.address, 'address', 200);
+  if (address !== undefined) patch.address = address;
+
+  const businessName = optionalProfileText(body.businessName, 'business name', 120);
+  if (businessName !== undefined) patch.businessName = businessName;
+
+  const businessDescription = optionalProfileText(
+    body.businessDescription,
+    'business description',
+    1000,
+  );
+  if (businessDescription !== undefined) patch.businessDescription = businessDescription;
+
+  if (Object.keys(patch).length === 0) {
+    throw new ServiceError('No profile fields were provided.', 400);
+  }
+
+  await users().updateOne(
+    { _id: toObjectId(userId) },
+    { $set: { ...patch, updatedAt: new Date() } },
+  );
+
+  return getMe(userId);
 }
 
 /* -------------------------------- actions -------------------------------- */
