@@ -1,59 +1,65 @@
-import { handle } from '../../lib/admin-helpers.ts'
+import type { Request } from 'express';
+import { handle } from '../../lib/admin-helpers.ts';
 
 import {
-  activateCategory,
   createCategory,
-  deactivateCategory,
   deleteCategory,
+  listCategories,
   listActiveCategories,
-  listAllCategories,
+  setCategoryActive,
   updateCategory,
-} from './category.service.ts'
+} from './category.service.ts';
 
-import type { CategoryInput } from './category.model.ts'
+const getId = (req: Request): string => {
+  return String(req.params.id);
+};
 
-const getId = (req: { params: { id?: string | string[] } }) =>
-  String(req.params.id)
+const getBody = (req: Request): Record<string, unknown> => {
+  return req.body &&
+    typeof req.body === 'object' &&
+    !Array.isArray(req.body)
+    ? req.body as Record<string, unknown>
+    : {};
+};
 
-function getBody(req: { body?: unknown }): CategoryInput {
-  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
-    return {}
-  }
-
-  return req.body as CategoryInput
-}
-
+// GET /api/categories/active
 export const listActiveCategoriesHandler = handle(
   'Could not load active categories.',
   () => listActiveCategories(),
-)
+);
 
+// GET /api/admin/categories
 export const listAllCategoriesHandler = handle(
   'Could not load categories.',
-  () => listAllCategories(),
-)
+  (req) => listCategories(req.query),
+);
 
+// POST /api/admin/categories
 export const createCategoryHandler = handle(
   'Could not create category.',
   (req) => createCategory(getBody(req)),
-)
+);
 
+// PATCH /api/admin/categories/:id
 export const updateCategoryHandler = handle(
   'Could not update category.',
   (req) => updateCategory(getId(req), getBody(req)),
-)
+);
 
+// PATCH /api/admin/categories/:id/activate
 export const activateCategoryHandler = handle(
   'Could not activate category.',
-  (req) => activateCategory(getId(req)),
-)
+  (req) => setCategoryActive(getId(req), true),
+);
 
+// PATCH /api/admin/categories/:id/deactivate
 export const deactivateCategoryHandler = handle(
   'Could not deactivate category.',
-  (req) => deactivateCategory(getId(req)),
-)
+  (req) => setCategoryActive(getId(req), false),
+);
 
+// DELETE /api/admin/categories/:id
 export const deleteCategoryHandler = handle(
   'Could not delete category.',
   (req) => deleteCategory(getId(req)),
-)
+);

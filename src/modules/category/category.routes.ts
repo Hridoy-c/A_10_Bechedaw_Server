@@ -1,27 +1,27 @@
-import { Router } from 'express'
-import { requireAdmin } from '../../middleware/require-admin.ts'
+import { Router } from 'express';
+import { requireAdmin } from '../../middleware/require-admin.ts';
 
 import {
-  activateCategoryHandler,
-  createCategoryHandler,
-  deactivateCategoryHandler,
-  deleteCategoryHandler,
   listActiveCategoriesHandler,
   listAllCategoriesHandler,
+  createCategoryHandler,
   updateCategoryHandler,
-} from './category.controller.ts'
+  activateCategoryHandler,
+  deactivateCategoryHandler,
+  deleteCategoryHandler,
+} from './category.controller.ts';
 
-export const categoryRouter = Router()
+export const categoryRouter = Router();
 
-// Public route
-categoryRouter.get('/active', listActiveCategoriesHandler)
+// Public
+categoryRouter.get('/active', listActiveCategoriesHandler);
 
-// Admin-only routes
-categoryRouter.use(requireAdmin)
+// Admin only
+categoryRouter.use(requireAdmin);
 
-categoryRouter.get('/', listAllCategoriesHandler)
-categoryRouter.post('/', createCategoryHandler)
-categoryRouter.patch('/:id', updateCategoryHandler)
-categoryRouter.patch('/:id/activate', activateCategoryHandler)
-categoryRouter.patch('/:id/deactivate', deactivateCategoryHandler)
-categoryRouter.delete('/:id', deleteCategoryHandler)
+categoryRouter.get('/', listAllCategoriesHandler);
+categoryRouter.post('/', createCategoryHandler);
+categoryRouter.patch('/:id', updateCategoryHandler);
+categoryRouter.patch('/:id/activate', activateCategoryHandler);
+categoryRouter.patch('/:id/deactivate', deactivateCategoryHandler);
+categoryRouter.delete('/:id', deleteCategoryHandler);
