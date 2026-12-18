@@ -1,263 +1,232 @@
+import { ObjectId, type Document, type WithId } from 'mongodb'
+import { db } from '../../config/db.ts'
+import { ServiceError, str, toObjectId } from '../../lib/admin-helpers.ts'
+import type { CategoryInput } from './category.model.ts'
 
-import { ObjectId, type Document } from 'mongodb';
-import { db } from '../../config/db.ts';
-import { ServiceError, str, toObjectId } from '../../lib/admin-helpers.ts';
-import {
-  type CategoryInput,
-  type CategoryDocument,
-  toCategory,
-  slugify,
-} from './category.model.ts';
+const categories = () => db.collection('category')
+const listings = () => db.collection('listing')
 
-const categories = () => db.collection<CategoryDocument>('category');
-const listings = () => db.collection('listing');
-
-function validateName(value: unknown): string {
-  const name = str(value);
-
-  if (!name || name.length < 2 || name.length > 80) {
-    throw new ServiceError(
-      'Category name must be 2-80 characters.',
-      400,
-    );
-  }
-
-  return name;
+function slugify(value: string) {
+  return value
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
 }
 
-function validateDescription(value: unknown) {
-  if (value === undefined) return undefined;
-  if (value === null || value === '') return null;
-
-  if (typeof value !== 'string' || value.length > 500) {
-    throw new ServiceError('Invalid description.', 400);
-  }
-
-  return value.trim();
+function escapeRegex(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function validateImage(value: unknown) {
-  if (value === undefined) return undefined;
-  if (value === null || value === '') return null;
-
-  if (typeof value !== 'string' || value.length > 2048) {
-    throw new ServiceError('Invalid image.', 400);
-  }
-
-  return value.trim();
-}
-
-function activeFilter(): Document {
+function toCategory(doc: WithId<Document>) {
   return {
-    $or: [
-      { isActive: true },
-      {
-        isActive: { $exists: false },
-        active: { $ne: false },
-      },
-    ],
-  };
-}
-
-async function ensureUniqueName(name: string, excludeId?: ObjectId) {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-  const existing = await categories().findOne({
-    name: { $regex: `^${escaped}$`, $options: 'i' },
-    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
-  });
-
-  if (existing) {
-    throw new ServiceError('Category already exists.', 409);
+    id: String(doc._id),
+    name: String(doc.name ?? ''),
+    slug: String(doc.slug ?? ''),
+    description: typeof doc.description === 'string' ? doc.description : null,
+    image: typeof doc.image === 'string' ? doc.image : null,
+    active: doc.active !== false,
+    createdAt: doc.createdAt ?? null,
+    updatedAt: doc.updatedAt ?? null,
   }
 }
+
+async function createUniqueSlug(name: string, excludeId?: ObjectId) {
+  const base = slugify(name)
+  let slug = base
+  let count = 1
+
+  while (
+    await categories().findOne({
+      slug,
+      ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+    })
+  ) {
+    slug = `${base}-${count++}`
+  }
+
+  return slug
+}
+
+/* ----------------------------- READ ----------------------------- */
 
 export async function listActiveCategories() {
   const docs = await categories()
-    .find(
-      {
-        $or: [
-          { isActive: true },
-          {
-            isActive: { $exists: false },
-            active: { $ne: false },
-          },
-        ],
-      },
-      {
-        projection: {
-          name: 1,
-          slug: 1,
-          description: 1,
-          image: 1,
-          isActive: 1,
-          active: 1,
-        },
-      },
-    )
+    .find({ active: { $ne: false } })
     .sort({ name: 1 })
-    .toArray();
+    .toArray()
 
-  return {
-    data: docs.map(toCategory),
-  };
+  return { data: docs.map(toCategory) }
 }
 
 export async function listAllCategories() {
   const docs = await categories()
     .find({})
     .sort({ createdAt: -1 })
-    .toArray();
+    .toArray()
 
-  return { data: docs.map(toCategory) };
+  return { data: docs.map(toCategory) }
 }
 
-export async function createCategory(body: CategoryInput) {
-  const name = validateName(body.name);
+/* ----------------------------- CREATE ----------------------------- */
 
-  await ensureUniqueName(name);
+export async function createCategory(input: CategoryInput) {
+  const name = str(input.name)
 
-  const now = new Date();
+  if (!name) {
+    throw new ServiceError('Category name is required.', 400)
+  }
 
-  const doc: CategoryDocument = {
-    _id: new ObjectId(),
+  if (name.length > 60) {
+    throw new ServiceError('Category name cannot exceed 60 characters.', 400)
+  }
+
+  const exists = await categories().findOne({
+    name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' },
+  })
+
+  if (exists) {
+    throw new ServiceError('This category already exists.', 409)
+  }
+
+  const now = new Date()
+
+  const category = {
     name,
-    slug: slugify(name),
-    description: validateDescription(body.description) ?? null,
-    image: validateImage(body.image) ?? null,
-    isActive: true,
+    slug: await createUniqueSlug(name),
+    description: str(input.description) ?? '',
+    image: str(input.image) ?? null,
+    active: input.active !== false,
     createdAt: now,
     updatedAt: now,
-  };
+  }
 
-  await categories().insertOne(doc);
+  const result = await categories().insertOne(category)
 
-  return { category: toCategory(doc) };
+  return {
+    category: {
+      id: String(result.insertedId),
+      ...category,
+    },
+  }
 }
 
-export async function updateCategory(id: string, body: CategoryInput) {
-  const categoryId = toObjectId(id);
+/* ----------------------------- UPDATE ----------------------------- */
 
-  const current = await categories().findOne({
-    _id: categoryId,
-  });
+export async function updateCategory(id: string, input: CategoryInput) {
+  const _id = toObjectId(id)
 
-  if (!current) {
-    throw new ServiceError('Category not found.', 404);
+  const existing = await categories().findOne({ _id })
+
+  if (!existing) {
+    throw new ServiceError('Category not found.', 404)
   }
 
-  const patch: Document = {};
-
-  if (body.name !== undefined) {
-    const name = validateName(body.name);
-
-    await ensureUniqueName(name, categoryId);
-
-    patch.name = name;
-    patch.slug = slugify(name);
+  const patch: Document = {
+    updatedAt: new Date(),
   }
 
-  const description = validateDescription(body.description);
-  const image = validateImage(body.image);
+  if (input.name !== undefined) {
+    const name = str(input.name)
 
-  if (description !== undefined) patch.description = description;
-  if (image !== undefined) patch.image = image;
-
-  if (body.isActive !== undefined) {
-    if (typeof body.isActive !== 'boolean') {
-      throw new ServiceError('Invalid isActive value.', 400);
+    if (!name) {
+      throw new ServiceError('Category name is required.', 400)
     }
 
-    patch.isActive = body.isActive;
+    if (name.length > 60) {
+      throw new ServiceError('Category name cannot exceed 60 characters.', 400)
+    }
+
+    const duplicate = await categories().findOne({
+      _id: { $ne: _id },
+      name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' },
+    })
+
+    if (duplicate) {
+      throw new ServiceError('This category already exists.', 409)
+    }
+
+    patch.name = name
+    patch.slug = await createUniqueSlug(name, _id)
   }
 
-  if (!Object.keys(patch).length) {
-    throw new ServiceError('No fields to update.', 400);
+  if (input.description !== undefined) {
+    patch.description = str(input.description) ?? ''
   }
 
-  patch.updatedAt = new Date();
+  if (input.image !== undefined) {
+    patch.image = str(input.image) ?? null
+  }
 
-  await categories().updateOne(
-    { _id: categoryId },
-    {
-      $set: patch,
-      $unset: { active: '' },
-    },
-  );
+  if (input.active !== undefined) {
+    patch.active = Boolean(input.active)
+  }
 
-  const updated = await categories().findOne({
-    _id: categoryId,
-  });
+  await categories().updateOne({ _id }, { $set: patch })
 
-  return { category: toCategory(updated!) };
+  const updated = await categories().findOne({ _id })
+
+  return { category: toCategory(updated!) }
 }
+
+/* ----------------------------- ACTIVATE ----------------------------- */
 
 export async function activateCategory(id: string) {
+  const _id = toObjectId(id)
+
   const result = await categories().updateOne(
-    { _id: toObjectId(id) },
-    {
-      $set: {
-        isActive: true,
-        updatedAt: new Date(),
-      },
-      $unset: { active: '' },
-    },
-  );
+    { _id },
+    { $set: { active: true, updatedAt: new Date() } },
+  )
 
   if (!result.matchedCount) {
-    throw new ServiceError('Category not found.', 404);
+    throw new ServiceError('Category not found.', 404)
   }
 
-  return { id, isActive: true };
+  return { id, active: true }
 }
+
+/* ----------------------------- DEACTIVATE ----------------------------- */
 
 export async function deactivateCategory(id: string) {
+  const _id = toObjectId(id)
+
   const result = await categories().updateOne(
-    { _id: toObjectId(id) },
-    {
-      $set: {
-        isActive: false,
-        updatedAt: new Date(),
-      },
-      $unset: { active: '' },
-    },
-  );
+    { _id },
+    { $set: { active: false, updatedAt: new Date() } },
+  )
 
   if (!result.matchedCount) {
-    throw new ServiceError('Category not found.', 404);
+    throw new ServiceError('Category not found.', 404)
   }
 
-  return { id, isActive: false };
+  return { id, active: false }
 }
 
-export async function deleteCategory(id: string) {
-  const categoryId = toObjectId(id);
+/* ----------------------------- DELETE ----------------------------- */
 
-  const category = await categories().findOne({
-    _id: categoryId,
-  });
+export async function deleteCategory(id: string) {
+  const _id = toObjectId(id)
+
+  const category = await categories().findOne({ _id })
 
   if (!category) {
-    throw new ServiceError('Category not found.', 404);
+    throw new ServiceError('Category not found.', 404)
   }
 
+  // Listing service stores categoryId as a string.
   const linkedListing = await listings().findOne({
-    $or: [
-      { categoryId },
-      { categoryId: id },
-    ],
-  });
+    categoryId: id,
+  })
 
   if (linkedListing) {
     throw new ServiceError(
-      'This category is used by listings. Deactivate it instead.',
+      'This category is being used by listings. Deactivate it instead.',
       409,
-    );
+    )
   }
 
-  await categories().deleteOne({
-    _id: categoryId,
-  });
+  await categories().deleteOne({ _id })
 
-  return { id, deleted: true };
+  return { id, deleted: true }
 }

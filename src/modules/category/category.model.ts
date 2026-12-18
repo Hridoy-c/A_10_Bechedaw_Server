@@ -23,13 +23,26 @@ export interface CategoryResponse {
   updatedAt: Date | null;
 }
 
+
+
+
 export interface CategoryInput {
-  name?: unknown;
-  description?: unknown;
-  image?: unknown;
-  isActive?: unknown;
+  name?: string
+  description?: string
+  image?: string | null
+  active?: boolean
 }
 
+export interface Category {
+  id: string
+  name: string
+  slug: string
+  description: string | null
+  image: string | null
+  active: boolean
+  createdAt: Date | null
+  updatedAt: Date | null
+}
 export function toCategory(
   doc: WithId<Document>,
 ): CategoryResponse {

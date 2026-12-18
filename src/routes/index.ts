@@ -10,5 +10,6 @@ router.use('/admin', adminRouter);
 router.use('/listings', listingRouter);
 router.use('/categories', categoryRouter);
 router.use('/users', userSelfRouter);
+router.use('/categories', categoryRouter)
 
 export default router;
