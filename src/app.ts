@@ -2,10 +2,13 @@ import 'dotenv/config';
 import express, { type Express, type Request, type Response } from 'express';
 import cors from 'cors';
 import router from './routes/index.ts';
+import { stripeWebhookHandler } from './modules/payment/payment.controller.ts';
 
 const app: Express = express();
 
-// Base64 product images are uploaded through JSON, so the default 100kb limit is too small.
+// Stripe needs the untouched raw body to verify the signature, so this goes FIRST.
+app.post('/api/payments/webhook', express.raw({ type: 'application/json' }), stripeWebhookHandler);
+
 app.use(express.json({ limit: '20mb' }));
 app.use(
   cors({

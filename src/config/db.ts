@@ -1,6 +1,6 @@
-import type { ClientSession } from 'mongodb';
-import { MongoClient } from 'mongodb';
-import 'dotenv/config';
+import type { ClientSession } from "mongodb";
+import { MongoClient } from "mongodb";
+import "dotenv/config";
 
 export const mongoClient = new MongoClient(process.env.MONGODB_URI as string);
 
@@ -10,15 +10,22 @@ export const mongoClient = new MongoClient(process.env.MONGODB_URI as string);
  */
 async function ensureIndexes() {
   try {
-    const applications = mongoClient.db('Bechedaw').collection('sellerApplications');
+    const applications = mongoClient.db("Bechedaw").collection("sellerApplications");
+    const orders = mongoClient.db("Bechedaw").collection("order");
+
     await Promise.all([
       applications.createIndex({ userId: 1 }, { unique: true }),
       applications.createIndex({ status: 1, createdAt: -1 }),
+      // One order per Stripe session. Partial, because new orders start with null.
+      orders.createIndex(
+        { stripeSessionId: 1 },
+        { unique: true, partialFilterExpression: { stripeSessionId: { $type: "string" } } },
+      ),
+      orders.createIndex({ buyerId: 1, createdAt: -1 }),
+      orders.createIndex({ sellerId: 1, createdAt: -1 }),
     ]);
   } catch (error) {
-    // Index creation must not prevent the API from starting on an existing
-    // deployment; admin actions still use safe, exact-id lookups.
-    console.error('Could not ensure seller application indexes:', error);
+    console.error("Could not ensure indexes:", error);
   }
 }
 
@@ -41,8 +48,8 @@ export async function withConsistentWrites<T>(
 
   try {
     session.startTransaction({
-      readConcern: { level: 'snapshot' },
-      writeConcern: { w: 'majority' },
+      readConcern: { level: "snapshot" },
+      writeConcern: { w: "majority" },
     });
 
     const result = await work(session);
@@ -58,10 +65,12 @@ export async function withConsistentWrites<T>(
   }
 }
 
+
 export async function connectToMongoDB() {
   try {
     await mongoClient.connect();
     await ensureIndexes();
+   
     console.log("You successfully connected to MongoDB!");
     return mongoClient;
   } catch (err) {
@@ -69,7 +78,7 @@ export async function connectToMongoDB() {
   }
 }
 
-export const db = mongoClient.db('Bechedaw');
+export const db = mongoClient.db("Bechedaw");
 
 // Call this only when your application terminates
 export async function disconnectFromMongoDB() {

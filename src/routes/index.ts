@@ -6,6 +6,8 @@ import { userSelfRouter } from '../modules/user/user.routes.ts';
 import { wishlistRouter } from '../modules/wishlist/wishlist.routes.ts';
 import { publicListingRouter } from '../modules/listing/public-listing.routes.ts';
 import { sellerApplicationRouter } from '../modules/seller/seller-application.routes.ts';
+import { paymentRouter } from '../modules/payment/payment.routes.ts';
+import { orderRouter } from '../modules/order/order.routes.ts';
 
 const router = Router();
 
@@ -16,5 +18,7 @@ router.use('/users', userSelfRouter);
 router.use('/wishlist', wishlistRouter);
 router.use('/seller', sellerApplicationRouter);
 router.use('/public/listings', publicListingRouter);
+router.use('/orders', orderRouter);
+router.use('/payments', paymentRouter);
 
 export default router;
