@@ -1,12 +1,31 @@
 import type { Request } from 'express';
 import { ObjectId, type Document } from 'mongodb';
 import { db } from '../../config/db.ts';
-import { getPage, pageMeta, ServiceError } from '../../lib/admin-helpers.ts';
+import {
+  getPage,
+  oneOf,
+  pageMeta,
+  searchFilter,
+  ServiceError,
+  str,
+} from '../../lib/admin-helpers.ts';
 
 const listings = () => db.collection('listing');
 const users = () => db.collection('user');
+const categories = () => db.collection('category');
 
 const RELATED_LIMIT = 4;
+
+const CONDITIONS = ['new', 'like-new', 'used', 'refurbished'] as const;
+const SORTS = ['newest', 'oldest', 'price-asc', 'price-desc', 'views'] as const;
+
+const SORT_FIELDS: Record<(typeof SORTS)[number], Document> = {
+  newest: { createdAt: -1 },
+  oldest: { createdAt: 1 },
+  'price-asc': { price: 1 },
+  'price-desc': { price: -1 },
+  views: { views: -1 },
+};
 
 function imagesOf(doc: Document): string[] {
   const images = Array.isArray(doc.images)
@@ -31,13 +50,85 @@ function toCard(doc: Document) {
   };
 }
 
-/* GET /api/public/listings?limit= (approved listings only, newest first) */
+function priceParam(value: unknown, name: string) {
+  const text = str(value);
+  if (text === undefined) return undefined;
+  const price = Number(text);
+  if (!Number.isFinite(price) || price < 0) {
+    throw new ServiceError(`Invalid ${name}.`, 400);
+  }
+  return price;
+}
+
+/** Accepts a category slug (or id) and returns a listing filter, or null if no active category matches. */
+async function categoryFilter(value: string): Promise<Document | null> {
+  const active = { active: { $ne: false } };
+
+  let doc = await categories().findOne(
+    { slug: value.toLowerCase(), ...active },
+    { projection: { _id: 1 } },
+  );
+  if (!doc && ObjectId.isValid(value)) {
+    doc = await categories().findOne(
+      { _id: new ObjectId(value), ...active },
+      { projection: { _id: 1 } },
+    );
+  }
+
+  return doc ? { categoryId: { $in: [String(doc._id), doc._id] } } : null;
+}
+
+/*
+ * GET /api/public/listings
+ * ?search=&category=<slug>&condition=new|like-new|used|refurbished
+ * &minPrice=&maxPrice=&location=&sort=newest|oldest|price-asc|price-desc|views&page=&limit=
+ * Approved listings only.
+ */
 export async function listPublicListings(query: Request['query']) {
   const { page, limit, skip } = getPage(query);
-  const filter: Document = { status: 'approved' };
+  const sort = oneOf(query.sort, SORTS, 'sort') ?? 'newest';
+  const condition = oneOf(query.condition, CONDITIONS, 'condition');
+
+  const and: Document[] = [{ status: 'approved' }];
+
+  const search = searchFilter(str(query.search), ['title', 'description', 'categoryName', 'location']);
+  if (Object.keys(search).length) and.push(search);
+
+  const location = searchFilter(str(query.location), ['location']);
+  if (Object.keys(location).length) and.push(location);
+
+  if (condition) and.push({ condition });
+
+  const category = str(query.category);
+  if (category) {
+    const match = await categoryFilter(category);
+    if (!match) return { data: [], ...pageMeta(0, page, limit) };
+    and.push(match);
+  }
+
+  const min = priceParam(query.minPrice, 'minimum price');
+  const max = priceParam(query.maxPrice, 'maximum price');
+  if (min !== undefined && max !== undefined && min > max) {
+    throw new ServiceError('Minimum price cannot be greater than maximum price.', 400);
+  }
+  if (min !== undefined || max !== undefined) {
+    and.push({
+      price: {
+        ...(min !== undefined && { $gte: min }),
+        ...(max !== undefined && { $lte: max }),
+      },
+    });
+  }
+
+  const filter: Document = { $and: and };
 
   const [docs, total] = await Promise.all([
-    listings().find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+    listings()
+      .find(filter)
+      .sort({ ...SORT_FIELDS[sort], _id: -1 }) // _id দিয়ে tie-break, তাই পেজিনেশনে ডুপ্লিকেট আসে না
+      .skip(skip)
+      .limit(limit)
+      .toArray(),
     listings().countDocuments(filter),
   ]);
 
