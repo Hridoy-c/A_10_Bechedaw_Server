@@ -1,5 +1,5 @@
 
-import { v2 as cloudinary } from 'cloudinary';
+import { configureCloudinary } from './cloudinary.ts';
 import { ServiceError } from './admin-helpers.ts';
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -67,20 +67,7 @@ function parseImage(value: unknown, name: string, index: number): ParsedImage {
 async function uploadToCloudinary(
   image: Extract<ParsedImage, { kind: 'upload' }>,
 ): Promise<string> {
-  const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
-  const apiKey = process.env.CLOUDINARY_API_KEY;
-  const apiSecret = process.env.CLOUDINARY_API_SECRET;
-
-  if (!cloudName || !apiKey || !apiSecret) {
-    throw new ServiceError('Cloudinary image upload is not configured.', 500);
-  }
-
-  cloudinary.config({
-    cloud_name: cloudName,
-    api_key: apiKey,
-    api_secret: apiSecret,
-    secure: true,
-  });
+  const cloudinary = configureCloudinary();
 
   try {
     const result = await cloudinary.uploader.upload(image.dataUrl, {

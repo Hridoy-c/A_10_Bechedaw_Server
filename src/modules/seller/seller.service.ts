@@ -1,17 +1,25 @@
 import type { Request } from "express";
-import type { Document, WithId } from "mongodb";
-import { db } from "../../config/db.ts";
+import type { ClientSession, Document, WithId } from "mongodb";
+import { db, withConsistentWrites } from "../../config/db.ts";
 import {
   getPage, oneOf, ownerFilter, pageMeta, searchFilter, ServiceError, str, toObjectId,
 } from "../../lib/admin-helpers.ts";
+import {
+  applicationPatchForAction,
+  loadAdminApplication,
+  sellerApplications,
+  updateApplicationAfterAction,
+} from "./seller-application.service.ts";
 
 export type SellerAction =
   | "approve"
   | "reject"
   | "suspend"
   | "reactivate"
+  | "unsuspend"
   | "ban"
-  | "unban";
+  | "unban"
+  | "reconsider";
 type DisplayStatus =
   | "pending"
   | "approved"
@@ -58,6 +66,33 @@ function getStatus(doc: Document): DisplayStatus {
   return doc.sellerStatus as DisplayStatus;
 }
 
+function dateRangeFilter(query: Request["query"]): Document {
+  const from = str(query.joinedFrom);
+  const to = str(query.joinedTo);
+  const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+  const range: Document = {};
+
+  if (from) {
+    if (!datePattern.test(from) || Number.isNaN(Date.parse(`${from}T00:00:00.000Z`))) {
+      throw new ServiceError('"joinedFrom" must be a YYYY-MM-DD date.', 400);
+    }
+    range.$gte = new Date(`${from}T00:00:00.000Z`);
+  }
+
+  if (to) {
+    if (!datePattern.test(to) || Number.isNaN(Date.parse(`${to}T00:00:00.000Z`))) {
+      throw new ServiceError('"joinedTo" must be a YYYY-MM-DD date.', 400);
+    }
+    range.$lte = new Date(`${to}T23:59:59.999Z`);
+  }
+
+  if (from && to && Date.parse(`${from}T00:00:00.000Z`) > Date.parse(`${to}T00:00:00.000Z`)) {
+    throw new ServiceError('"joinedFrom" must be before "joinedTo".', 400);
+  }
+
+  return Object.keys(range).length ? { createdAt: range } : {};
+}
+
 function statusFilter(
   status: (typeof STATUS_FILTERS)[number] | undefined,
 ): Document {
@@ -72,29 +107,61 @@ function statusFilter(
   };
 }
 
-function toSeller(doc: WithId<Document>) {
+function safeApplicationDocuments(application: WithId<Document> | null) {
+  const raw = application?.nidOrDocument ?? application?.documents;
+  if (!Array.isArray(raw)) return [];
+
+  return raw.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const document = item as Record<string, unknown>;
+    return [
+      {
+        name: typeof document.name === "string" ? document.name : "Verification document",
+        format: typeof document.format === "string" ? document.format : null,
+        bytes: Number(document.bytes ?? 0),
+        uploadedAt: document.uploadedAt ?? null,
+      },
+    ];
+  });
+}
+
+function toSeller(doc: WithId<Document>, application: WithId<Document> | null = null) {
+  const documents = application
+    ? safeApplicationDocuments(application)
+    : Array.isArray(doc.documents)
+      ? doc.documents
+      : doc.documentUrl
+        ? [doc.documentUrl]
+        : [];
+
   return {
     id: String(doc._id),
     name: doc.name ?? "",
     email: doc.email ?? "",
     image: doc.image ?? null,
     phone: doc.phone ?? null,
-    address: doc.address ?? null,
-    businessName: doc.businessName ?? null,
-    businessDescription: doc.businessDescription ?? null,
-    nidNumber: doc.nidNumber ?? null,
-    documents: Array.isArray(doc.documents)
-      ? doc.documents
-      : doc.documentUrl
-        ? [doc.documentUrl]
-        : [],
+    address: application?.address ?? doc.address ?? null,
+    businessName: application?.businessName ?? doc.businessName ?? null,
+    businessDescription:
+      application?.businessDescription ?? doc.businessDescription ?? null,
+    nidNumber: application?.nidNumber ?? doc.nidNumber ?? null,
+    documents,
     sellerStatus: doc.sellerStatus as "pending" | "approved" | "rejected",
     banned: Boolean(doc.banned),
     suspended: Boolean(doc.sellerSuspended),
-    rejectionReason: doc.rejectionReason ?? null,
-    appliedAt: doc.sellerAppliedAt ?? doc.createdAt ?? null,
-    createdAt: doc.createdAt ?? null,
+    rejectionReason: application?.rejectionReason ?? doc.rejectionReason ?? null,
+    appliedAt:
+      application?.createdAt ?? doc.sellerAppliedAt ?? doc.createdAt ?? null,
+    createdAt: application?.createdAt ?? doc.createdAt ?? null,
   };
+}
+
+async function sellerWithApplication(doc: WithId<Document> | undefined) {
+  if (!doc) return null;
+  const application = await sellerApplications().findOne({
+    userId: String(doc._id),
+  });
+  return toSeller(doc, application);
 }
 
 async function findSeller(id: string) {
@@ -108,7 +175,7 @@ async function findSeller(id: string) {
 
 /* --------------------------------- reads --------------------------------- */
 
-/** ?search=(name|email|business)&status=pending|approved|rejected|suspended|banned&page=&limit= */
+/** ?search=(name|email|business)&status=pending|approved|rejected|suspended|banned&joinedFrom=&joinedTo=&page=&limit= */
 export async function listSellers(query: Request["query"]) {
   const { page, limit, skip } = getPage(query);
   const status = oneOf(query.status, STATUS_FILTERS, "status");
@@ -116,6 +183,7 @@ export async function listSellers(query: Request["query"]) {
   const filter: Document = {
     ...BASE,
     ...statusFilter(status),
+    ...dateRangeFilter(query),
     ...searchFilter(str(query.search), ["name", "email", "businessName"]),
   };
 
@@ -129,34 +197,39 @@ export async function listSellers(query: Request["query"]) {
     users().countDocuments(filter),
   ]);
 
-  return { data: docs.map(toSeller), ...pageMeta(total, page, limit) };
+  const data = await Promise.all(docs.map(sellerWithApplication));
+  return {
+    data: data.filter((seller) => seller !== null),
+    ...pageMeta(total, page, limit),
+  };
+}
+
+/** Dashboard totals are loaded server-side, independent of the current page/filter. */
+export async function getSellerStats() {
+  const [total, ...statusCounts] = await Promise.all([
+    users().countDocuments(BASE),
+    ...STATUS_FILTERS.map((status) =>
+      users().countDocuments({ ...BASE, ...statusFilter(status) }),
+    ),
+  ]);
+
+  return {
+    total,
+    pending: statusCounts[0],
+    approved: statusCounts[1],
+    rejected: statusCounts[2],
+    suspended: statusCounts[3],
+    banned: statusCounts[4],
+  };
 }
 
 export async function getSeller(id: string) {
-  return { seller: toSeller(await findSeller(id)) };
+  return { seller: await sellerWithApplication(await findSeller(id)) };
 }
 
 export async function getApplication(id: string) {
-  const s = toSeller(await findSeller(id));
-  return {
-    application: {
-      sellerId: s.id,
-      applicant: {
-        name: s.name,
-        email: s.email,
-        phone: s.phone,
-        image: s.image,
-      },
-      businessName: s.businessName,
-      businessDescription: s.businessDescription,
-      nidNumber: s.nidNumber,
-      address: s.address,
-      documents: s.documents,
-      status: s.sellerStatus,
-      rejectionReason: s.rejectionReason,
-      appliedAt: s.appliedAt,
-    },
-  };
+  const seller = await findSeller(id);
+  return { application: await loadAdminApplication(String(seller._id)) };
 }
 
 /** Assumes "listing" documents store the owner in `sellerId`. */
@@ -251,13 +324,47 @@ const RULES: Record<
   },
   suspend: { from: ["approved"], set: () => ({ sellerSuspended: true }) },
   reactivate: { from: ["suspended"], set: () => ({ sellerSuspended: false }) },
+  unsuspend: { from: ["suspended"], set: () => ({ sellerSuspended: false }) },
   ban: { from: ["approved", "suspended"], set: () => ({ banned: true }) },
   unban: { from: ["banned"], set: () => ({ banned: false }) },
+  reconsider: {
+    from: ["rejected"],
+    set: () => ({
+      sellerStatus: "pending",
+      role: "seller",
+      rejectionReason: null,
+      sellerSuspended: false,
+    }),
+  },
 };
+
+async function restoreUser(
+  doc: WithId<Document>,
+  patch: Document,
+  session?: ClientSession,
+) {
+  const restore: Document = { updatedAt: doc.updatedAt ?? null };
+  for (const key of Object.keys(patch)) restore[key] = doc[key] ?? null;
+  await users().updateOne({ _id: doc._id }, { $set: restore }, { session });
+}
+
+async function restoreApplication(
+  previous: WithId<Document> | null,
+  userId: string,
+  session?: ClientSession,
+) {
+  if (previous) {
+    const { _id, ...fields } = previous;
+    await sellerApplications().replaceOne({ _id }, fields, { session });
+  } else {
+    await sellerApplications().deleteOne({ userId }, { session });
+  }
+}
 
 export async function applySellerAction(
   id: string,
   action: SellerAction,
+  adminId: string,
   reason?: string,
 ) {
   const doc = await findSeller(id);
@@ -271,9 +378,23 @@ export async function applySellerAction(
     );
   }
 
-  await users().updateOne(
-    { _id: doc._id },
-    { $set: { ...rule.set(reason), updatedAt: new Date() } },
-  );
-  return toSeller(await findSeller(id));
+  const userPatch = { ...rule.set(reason), updatedAt: new Date() };
+  const applicationPatch = applicationPatchForAction(action, adminId, reason);
+  const previousApplication = await sellerApplications().findOne({
+    userId: String(doc._id),
+  });
+
+  try {
+    await withConsistentWrites(async (session) => {
+      await users().updateOne({ _id: doc._id }, { $set: userPatch }, { session });
+      await updateApplicationAfterAction(doc._id, applicationPatch, session);
+    });
+  } catch (error) {
+    // Standalone fallback: undo both writes if the second one fails.
+    await restoreUser(doc, userPatch);
+    await restoreApplication(previousApplication, String(doc._id));
+    throw error;
+  }
+
+  return sellerWithApplication(await findSeller(id));
 }
