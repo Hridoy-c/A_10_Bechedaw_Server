@@ -8,6 +8,7 @@ import { publicListingRouter } from '../modules/listing/public-listing.routes.ts
 import { sellerApplicationRouter } from '../modules/seller/seller-application.routes.ts';
 import { paymentRouter } from '../modules/payment/payment.routes.ts';
 import { orderRouter } from '../modules/order/order.routes.ts';
+import { reviewRouter } from '../modules/review/review.routes.ts';
 
 const router = Router();
 
@@ -20,5 +21,6 @@ router.use('/seller', sellerApplicationRouter);
 router.use('/public/listings', publicListingRouter);
 router.use('/orders', orderRouter);
 router.use('/payments', paymentRouter);
+router.use('/reviews', reviewRouter);
 
 export default router;

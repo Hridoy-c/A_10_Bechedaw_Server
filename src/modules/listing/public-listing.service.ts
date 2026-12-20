@@ -9,6 +9,11 @@ import {
   ServiceError,
   str,
 } from '../../lib/admin-helpers.ts';
+import {
+  getListingReviewSummary,
+  hydrateReviewAuthors,
+  reviews,
+} from '../review/review.service.ts';
 
 const listings = () => db.collection('listing');
 const users = () => db.collection('user');
@@ -174,6 +179,34 @@ export async function getPublicListing(id: string) {
         .toArray()
     : [];
 
+  const sellerIdObj = ObjectId.isValid(sellerId) ? new ObjectId(sellerId) : null;
+
+  const [reviewDocs, reviewSummary, sellerStats] = await Promise.all([
+    reviews()
+      .find({ listingId: doc._id })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(50)
+      .toArray(),
+    getListingReviewSummary(doc._id),
+    sellerIdObj
+      ? reviews()
+          .aggregate([
+            { $match: { sellerId: sellerIdObj } },
+            {
+              $group: {
+                _id: '$sellerId',
+                reviewCount: { $sum: 1 },
+                rating: { $avg: '$rating' },
+              },
+            },
+          ])
+          .toArray()
+      : Promise.resolve([]),
+  ]);
+
+  const hydratedReviews = await hydrateReviewAuthors(reviewDocs);
+  const sellerReviewMeta = sellerStats[0] as { rating?: number; reviewCount?: number } | undefined;
+
   const status =
     doc.status === 'sold'
       ? 'sold'
@@ -190,9 +223,16 @@ export async function getPublicListing(id: string) {
         id: sellerId,
         name: String(seller?.name ?? 'Seller'),
         image: typeof seller?.image === 'string' ? seller.image : null,
+        rating:
+          sellerReviewMeta?.reviewCount && sellerReviewMeta.reviewCount > 0
+            ? Math.round(Number(sellerReviewMeta.rating ?? 0) * 10) / 10
+            : null,
+        reviewCount: Number(sellerReviewMeta?.reviewCount ?? 0),
         verified: seller?.sellerStatus === 'approved',
         memberSince: seller?.createdAt ?? doc.createdAt ?? null,
       },
+      reviews: hydratedReviews,
+      reviewSummary,
     },
     related: relatedDocs.map(toCard),
   };

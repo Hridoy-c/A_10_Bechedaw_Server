@@ -193,6 +193,20 @@ async function markCancelled(session: Stripe.Checkout.Session) {
   );
 }
 
+export async function syncCheckoutSession(sessionId: string) {
+  if (!sessionId.startsWith('cs_')) return;
+  try {
+    const session = await getStripe().checkout.sessions.retrieve(sessionId);
+    if (session.payment_status === 'paid') {
+      await markPaid(session);
+    } else if (session.status === 'expired') {
+      await markCancelled(session);
+    }
+  } catch (error) {
+    console.error('[payment] could not sync checkout session', sessionId, error);
+  }
+}
+
 export async function handleStripeEvent(event: Stripe.Event) {
   switch (event.type) {
     case 'checkout.session.completed':

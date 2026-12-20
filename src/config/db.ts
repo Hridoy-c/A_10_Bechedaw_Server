@@ -12,6 +12,7 @@ async function ensureIndexes() {
   try {
     const applications = mongoClient.db("Bechedaw").collection("sellerApplications");
     const orders = mongoClient.db("Bechedaw").collection("order");
+    const reviews = mongoClient.db("Bechedaw").collection("review");
 
     await Promise.all([
       applications.createIndex({ userId: 1 }, { unique: true }),
@@ -23,6 +24,11 @@ async function ensureIndexes() {
       ),
       orders.createIndex({ buyerId: 1, createdAt: -1 }),
       orders.createIndex({ sellerId: 1, createdAt: -1 }),
+      // One review per order.
+      reviews.createIndex({ orderId: 1 }, { unique: true }),
+      reviews.createIndex({ listingId: 1, createdAt: -1 }),
+      reviews.createIndex({ buyerId: 1, createdAt: -1 }),
+      reviews.createIndex({ sellerId: 1, createdAt: -1 }),
     ]);
   } catch (error) {
     console.error("Could not ensure indexes:", error);
