@@ -4,8 +4,11 @@ import { getAuthenticatedUser } from '../../middleware/require-auth.ts';
 import {
   createReview,
   deleteReview,
+  deleteReviewByAdmin,
+  listAdminReviews,
   listListingReviews,
   listMyReviews,
+  listSellerReviews,
   updateReview,
 } from './review.service.ts';
 
@@ -21,6 +24,11 @@ export const listListingReviewsHandler = handle('Could not load reviews.', (req)
 /** GET /api/reviews/my */
 export const listMyReviewsHandler = handle('Could not load your reviews.', (req, res) =>
   listMyReviews(getAuthenticatedUser(res).id, req.query),
+);
+
+/** GET /api/reviews/seller */
+export const listSellerReviewsHandler = handle('Could not load seller reviews.', (req, res) =>
+  listSellerReviews(getAuthenticatedUser(res).id, req.query),
 );
 
 /** POST /api/reviews */
@@ -45,6 +53,16 @@ export const updateReviewHandler = handle('Could not update review.', (req, res)
 /** DELETE /api/reviews/:id */
 export const deleteReviewHandler = handle('Could not delete review.', (req, res) =>
   deleteReview(getAuthenticatedUser(res), String(req.params.id ?? '')),
+);
+
+/** GET /api/admin/reviews */
+export const listAdminReviewsHandler = handle('Could not load reviews.', (req) =>
+  listAdminReviews(req.query),
+);
+
+/** DELETE /api/admin/reviews/:id */
+export const deleteAdminReviewHandler = handle('Could not delete review.', (req) =>
+  deleteReviewByAdmin(String(req.params.id ?? '')),
 );
 
 
