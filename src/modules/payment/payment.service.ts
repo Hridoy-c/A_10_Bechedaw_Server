@@ -215,7 +215,31 @@ export async function handleStripeEvent(event: Stripe.Event) {
     case 'checkout.session.expired':
     case 'checkout.session.async_payment_failed':
       return markCancelled(event.data.object as Stripe.Checkout.Session);
+          case 'charge.refunded':
+      return markRefundedFromCharge(event.data.object as Stripe.Charge);
     default:
       return;
   }
+}
+
+async function markRefundedFromCharge(charge: Stripe.Charge) {
+  if (!charge.refunded) return; // ignore partial refunds
+  const paymentIntent =
+    typeof charge.payment_intent === 'string' ? charge.payment_intent : charge.payment_intent?.id;
+  if (!paymentIntent) return;
+
+  const refund = (charge as unknown as { refunds?: { data?: Array<{ id: string }> } }).refunds?.data?.[0];
+  await orders().updateOne(
+    { paymentIntent, status: { $in: ['paid', 'delivered'] }, refundStatus: { $ne: 'processing' } },
+    {
+      $set: {
+        status: 'refunded',
+        refundId: refund?.id ?? null,
+        refundAmount: charge.amount_refunded / 100,
+        refundStatus: 'succeeded',
+        refundedAt: new Date(),
+        updatedAt: new Date(),
+      },
+    },
+  );
 }
