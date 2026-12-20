@@ -9,6 +9,7 @@ import { sellerApplicationRouter } from '../modules/seller/seller-application.ro
 import { paymentRouter } from '../modules/payment/payment.routes.ts';
 import { orderRouter } from '../modules/order/order.routes.ts';
 import { reviewRouter } from '../modules/review/review.routes.ts';
+import { overviewRouter } from '../modules/overview/overview.routes.ts';
 
 const router = Router();
 
@@ -22,5 +23,6 @@ router.use('/public/listings', publicListingRouter);
 router.use('/orders', orderRouter);
 router.use('/payments', paymentRouter);
 router.use('/reviews', reviewRouter);
+router.use('/overview', overviewRouter);
 
 export default router;

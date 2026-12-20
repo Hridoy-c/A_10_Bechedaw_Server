@@ -7,6 +7,7 @@ import { adminReviewRouter } from '../modules/review/review.routes.ts';
 import { sellerRouter } from '../modules/seller/seller.routes.ts';
 import { userRouter } from '../modules/user/user.routes.ts';
 import { transactionRouter } from '../modules/transaction/transaction.routes.ts';
+import { adminOverviewRouter, overviewRouter } from '../modules/overview/overview.routes.ts';
 
 export const adminRouter = Router();
 
@@ -21,3 +22,4 @@ adminRouter.use('/listings', adminListingRouter);
 adminRouter.use('/orders', adminOrderRouter);
 adminRouter.use('/reviews', adminReviewRouter);
 adminRouter.use('/transactions', transactionRouter);
+adminRouter.use('/overview', adminOverviewRouter);
