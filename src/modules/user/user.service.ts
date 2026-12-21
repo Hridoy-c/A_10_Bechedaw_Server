@@ -98,11 +98,21 @@ export async function getUser(id: string) {
   return { user: toUser(await findUser(id)) };
 }
 
-/** Orders placed by this user. Assumes the buyer is stored in `userId` (or `buyerId`). */
-export async function getUserOrders(id: string, query: Request["query"]) {
+/**
+ * GET /api/admin/users/:id/orders
+ * Returns orders purchased by the selected user.
+ */
+export async function getUserOrders(
+  id: string,
+  query: Request["query"],
+) {
   await findUser(id);
+
   const { page, limit, skip } = getPage(query);
-  const match = ownerFilter(id, ["userId", "buyerId"]);
+
+  // Current orders use buyerId.
+  // userId is retained for compatibility with older records.
+  const match = ownerFilter(id, ["buyerId", "userId"]);
 
   const [docs, total] = await Promise.all([
     db
@@ -112,21 +122,21 @@ export async function getUserOrders(id: string, query: Request["query"]) {
       .skip(skip)
       .limit(limit)
       .toArray(),
+
     db.collection("order").countDocuments(match),
   ]);
 
   return {
-    data: docs.map((o) => ({
-      id: String(o._id),
-      title: o.title ?? o.listingTitle ?? "Order",
-      total: Number(o.total ?? o.amount ?? 0),
-      status: String(o.status ?? "pending"),
-      createdAt: o.createdAt ?? null,
+    data: docs.map((order) => ({
+      id: String(order._id),
+      title: String(order.title ?? "Order"),
+      total: Number(order.total ?? 0),
+      status: String(order.status ?? "pending"),
+      createdAt: order.createdAt ?? null,
     })),
     ...pageMeta(total, page, limit),
   };
 }
-
 /* ----------------------------- current profile ----------------------------- */
 
 function optionalProfileText(value: unknown, name: string, max: number) {
