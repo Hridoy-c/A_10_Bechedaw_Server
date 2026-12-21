@@ -466,21 +466,32 @@ export async function confirmDeliveryByBuyer(
  * GET /api/admin/orders
  * Admin can monitor all paid orders.
  */
+
+/**
+ * GET /api/admin/orders
+ * Admin can filter orders by buyer, seller, status and search.
+ */
 export async function listAdminOrders(
-  query: Request['query'],
+  query: Request["query"],
 ) {
   const { page, limit, skip } = getPage(query);
 
-  const status = oneOf(query.status, ORDER_STATUSES, 'status');
+  const status = oneOf(query.status, ORDER_STATUSES, "status");
+
+  // View Orders: filter by buyer/user ID.
+  const userId = str(query.userId);
+
+  // View Sales: filter by seller ID.
+  const sellerId = str(query.sellerId);
 
   const search = searchFilter(str(query.search), [
-    'title',
-    'delivery.name',
-    'delivery.phone',
-    'delivery.address',
-    'delivery.city',
-    'delivery.district',
-    'delivery.area',
+    "title",
+    "delivery.name",
+    "delivery.phone",
+    "delivery.address",
+    "delivery.city",
+    "delivery.district",
+    "delivery.area",
   ]);
 
   const conditions: Document[] = [
@@ -489,6 +500,19 @@ export async function listAdminOrders(
 
   if (status) {
     conditions.push({ status });
+  }
+
+  if (userId) {
+    conditions.push({
+      $or: [
+        { buyerId: userId },
+        { userId },
+      ],
+    });
+  }
+
+  if (sellerId) {
+    conditions.push({ sellerId });
   }
 
   if (Object.keys(search).length > 0) {
@@ -517,22 +541,22 @@ export async function listAdminOrders(
     orders().countDocuments(filter),
 
     orders().countDocuments({
-      status: 'pending',
-      paymentStatus: 'paid',
+      status: "pending",
+      paymentStatus: "paid",
     }),
 
-    orders().countDocuments({ status: 'confirmed' }),
+    orders().countDocuments({ status: "confirmed" }),
 
-    orders().countDocuments({ status: 'shipped' }),
+    orders().countDocuments({ status: "shipped" }),
 
-    orders().countDocuments({ status: 'delivered' }),
+    orders().countDocuments({ status: "delivered" }),
 
     orders().countDocuments({
-      status: 'cancelled',
-      paymentStatus: 'paid',
+      status: "cancelled",
+      paymentStatus: "paid",
     }),
 
-    orders().countDocuments({ status: 'refunded' }),
+    orders().countDocuments({ status: "refunded" }),
   ]);
 
   const userNames = await loadUserNames([
@@ -543,10 +567,12 @@ export async function listAdminOrders(
   return {
     data: docs.map((doc) => ({
       ...toOrder(doc),
+
       buyerName:
-        userNames.get(String(doc.buyerId ?? '')) ?? 'Buyer',
+        userNames.get(String(doc.buyerId ?? "")) ?? "Buyer",
+
       sellerName:
-        userNames.get(String(doc.sellerId ?? '')) ?? 'Seller',
+        userNames.get(String(doc.sellerId ?? "")) ?? "Seller",
     })),
 
     stats: {
@@ -569,6 +595,7 @@ export async function listAdminOrders(
     ...pageMeta(total, page, limit),
   };
 }
+
 
 /**
  * GET /api/orders/by-session/:sessionId

@@ -1,3 +1,4 @@
+
 import type { Request } from 'express';
 import { ObjectId, type Document, type WithId } from 'mongodb';
 import { db } from '../../config/db.ts';
@@ -55,9 +56,25 @@ function slugify(value: string) {
 
 function requiredText(value: unknown, name: string, min: number, max: number) {
   const text = str(value);
-  if (!text) throw new ServiceError(`${name} is required.`, 400);
-  if (text.length < min) throw new ServiceError(`${name} must be at least ${min} characters.`, 400);
-  if (text.length > max) throw new ServiceError(`${name} must be at most ${max} characters.`, 400);
+
+  if (!text) {
+    throw new ServiceError(`${name} is required.`, 400);
+  }
+
+  if (text.length < min) {
+    throw new ServiceError(
+      `${name} must be at least ${min} characters.`,
+      400,
+    );
+  }
+
+  if (text.length > max) {
+    throw new ServiceError(
+      `${name} must be at most ${max} characters.`,
+      400,
+    );
+  }
+
   return text;
 }
 
@@ -65,16 +82,26 @@ function validPrice(value: unknown, fallback?: number) {
   if (value === undefined && fallback !== undefined) return fallback;
 
   const price = typeof value === 'number' ? value : Number(value);
+
   if (!Number.isFinite(price) || price < 0.01 || price > 100_000_000) {
-    throw new ServiceError('Price must be between 0.01 and 100000000.', 400);
+    throw new ServiceError(
+      'Price must be between 0.01 and 100000000.',
+      400,
+    );
   }
+
   return Math.round(price * 100) / 100;
 }
 
 function validCondition(value: unknown, fallback?: ListingCondition) {
   if (value === undefined && fallback) return fallback;
+
   const condition = oneOf(value, LISTING_CONDITIONS, 'condition');
-  if (!condition) throw new ServiceError('Condition is required.', 400);
+
+  if (!condition) {
+    throw new ServiceError('Condition is required.', 400);
+  }
+
   return condition;
 }
 
@@ -98,7 +125,9 @@ function toListing(doc: WithId<Document>): ListingView {
     price: Number(doc.price ?? 0),
     location: String(doc.location ?? ''),
     images: Array.isArray(doc.images)
-      ? doc.images.filter((image): image is string => typeof image === 'string')
+      ? doc.images.filter(
+          (image): image is string => typeof image === 'string',
+        )
       : doc.image
         ? [String(doc.image)]
         : [],
@@ -114,22 +143,37 @@ function toListing(doc: WithId<Document>): ListingView {
 async function resolveCategory(value: unknown) {
   const idText = requiredText(value, 'Category', 1, 100);
   const id = toObjectId(idText);
+
   const doc = await categories().findOne(
     { _id: id, active: { $ne: false } },
     { projection: { name: 1 } },
   );
-  if (!doc) throw new ServiceError('Category not found or inactive.', 400);
+
+  if (!doc) {
+    throw new ServiceError('Category not found or inactive.', 400);
+  }
 
   const name = str(doc.name);
-  if (!name) throw new ServiceError('Category is missing a name.', 400);
+
+  if (!name) {
+    throw new ServiceError('Category is missing a name.', 400);
+  }
+
   return { id, name };
 }
 
 async function findOwnedListing(userId: string, id: string) {
   const doc = await listings().findOne({
-    $and: [{ _id: toObjectId(id) }, ownerFilter(userId, ['sellerId'])],
+    $and: [
+      { _id: toObjectId(id) },
+      ownerFilter(userId, ['sellerId']),
+    ],
   });
-  if (!doc) throw new ServiceError('Listing not found.', 404);
+
+  if (!doc) {
+    throw new ServiceError('Listing not found.', 404);
+  }
+
   return doc;
 }
 
@@ -159,16 +203,29 @@ async function assertNoConfirmedOrder(listingId: string) {
   }
 }
 
-/** ?search=&status=pending|approved|rejected|sold&sort=newest|oldest|price-asc|price-desc|views|title&page=&limit= */
-export async function listMyListings(userId: string, query: Request['query']) {
+/** GET /api/listings/my-listings */
+export async function listMyListings(
+  userId: string,
+  query: Request['query'],
+) {
   const { page, limit, skip } = getPage(query);
   const status = validStatus(query.status);
   const sort = oneOf(query.sort, LISTING_SORTS, 'sort') ?? 'newest';
 
-  const and: Document[] = [ownerFilter(userId, ['sellerId'])];
+  const and: Document[] = [
+    ownerFilter(userId, ['sellerId']),
+  ];
+
   if (status) and.push({ status });
-  const search = searchFilter(str(query.search), ['title', 'description', 'location']);
-  if (Object.keys(search).length > 0) and.push(search);
+
+  const search = searchFilter(
+    str(query.search),
+    ['title', 'description', 'location'],
+  );
+
+  if (Object.keys(search).length > 0) {
+    and.push(search);
+  }
 
   const filter: Document = { $and: and };
 
@@ -182,16 +239,29 @@ export async function listMyListings(userId: string, query: Request['query']) {
     listings().countDocuments(filter),
   ]);
 
-  return { data: docs.map(toListing), ...pageMeta(total, page, limit) };
+  return {
+    data: docs.map(toListing),
+    ...pageMeta(total, page, limit),
+  };
 }
 
 export async function getListing(userId: string, id: string) {
-  return { listing: toListing(await findOwnedListing(userId, id)) };
+  return {
+    listing: toListing(await findOwnedListing(userId, id)),
+  };
 }
 
-export async function createListing(userId: string, body: ListingInput) {
+export async function createListing(
+  userId: string,
+  body: ListingInput,
+) {
   const title = requiredText(body.title, 'Title', 5, 120);
-  const description = requiredText(body.description, 'Description', 20, 2000);
+  const description = requiredText(
+    body.description,
+    'Description',
+    20,
+    2000,
+  );
   const category = await resolveCategory(body.categoryId);
   const condition = validCondition(body.condition);
   const price = validPrice(body.price);
@@ -199,6 +269,7 @@ export async function createListing(userId: string, body: ListingInput) {
   const images = await normalizeImages(body.images, slugify(title));
 
   const now = new Date();
+
   const doc = {
     _id: new ObjectId(),
     sellerId: new ObjectId(userId),
@@ -217,40 +288,92 @@ export async function createListing(userId: string, body: ListingInput) {
   };
 
   await listings().insertOne(doc);
-  return { listing: toListing(doc as WithId<Document>) };
+
+  return {
+    listing: toListing(doc as WithId<Document>),
+  };
 }
 
-export async function updateListing(userId: string, id: string, body: ListingInput) {
+/**
+ * PATCH /api/listings/:id
+ *
+ * Seller edits an approved listing:
+ * - status becomes pending
+ * - featured status is removed
+ * - admin must approve it again
+ */
+export async function updateListing(
+  userId: string,
+  id: string,
+  body: ListingInput,
+) {
   const current = await findOwnedListing(userId, id);
+
   await assertNoConfirmedOrder(id);
 
   const patch: Document = {};
 
-  if (body.title !== undefined) patch.title = requiredText(body.title, 'Title', 5, 120);
-  if (body.description !== undefined) {
-    patch.description = requiredText(body.description, 'Description', 20, 2000);
+  if (body.title !== undefined) {
+    patch.title = requiredText(body.title, 'Title', 5, 120);
   }
+
+  if (body.description !== undefined) {
+    patch.description = requiredText(
+      body.description,
+      'Description',
+      20,
+      2000,
+    );
+  }
+
   if (body.categoryId !== undefined) {
     const category = await resolveCategory(body.categoryId);
     patch.categoryId = category.id;
     patch.categoryName = category.name;
   }
+
   if (body.condition !== undefined) {
     patch.condition = validCondition(body.condition);
   }
-  if (body.price !== undefined) patch.price = validPrice(body.price);
-  if (body.location !== undefined) patch.location = requiredText(body.location, 'Location', 2, 120);
+
+  if (body.price !== undefined) {
+    patch.price = validPrice(body.price);
+  }
+
+  if (body.location !== undefined) {
+    patch.location = requiredText(
+      body.location,
+      'Location',
+      2,
+      120,
+    );
+  }
+
   if (body.images !== undefined) {
-    patch.images = await normalizeImages(body.images, slugify(String(patch.title ?? current.title ?? 'listing')));
+    patch.images = await normalizeImages(
+      body.images,
+      slugify(String(patch.title ?? current.title ?? 'listing')),
+    );
   }
 
   if (Object.keys(patch).length === 0) {
     throw new ServiceError('No listing fields were provided.', 400);
   }
 
+  // An approved listing must be reviewed again after seller edits.
+  if (current.status === 'approved') {
+    patch.status = 'pending';
+    patch.isFeatured = false;
+  }
+
   await listings().updateOne(
     { _id: current._id },
-    { $set: { ...patch, updatedAt: new Date() } },
+    {
+      $set: {
+        ...patch,
+        updatedAt: new Date(),
+      },
+    },
   );
 
   return getListing(userId, id);
@@ -258,8 +381,18 @@ export async function updateListing(userId: string, id: string, body: ListingInp
 
 export async function deleteListing(userId: string, id: string) {
   const current = await findOwnedListing(userId, id);
+
   await assertNoConfirmedOrder(id);
 
-  await listings().deleteOne({ _id: current._id, sellerId: { $in: [userId, new ObjectId(userId)] } });
-  return { id, deleted: true };
+  await listings().deleteOne({
+    _id: current._id,
+    sellerId: {
+      $in: [userId, new ObjectId(userId)],
+    },
+  });
+
+  return {
+    id,
+    deleted: true,
+  };
 }
