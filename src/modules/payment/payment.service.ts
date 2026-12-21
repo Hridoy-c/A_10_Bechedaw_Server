@@ -1,4 +1,5 @@
 
+import { randomUUID } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import type Stripe from 'stripe';
 
@@ -22,6 +23,7 @@ const CLIENT_URL = (
 ).replace(/\/+$/, '');
 
 const WEBHOOK_LOCK_TIMEOUT = 5 * 60 * 1000;
+const PAYMENT_LOCK_TIMEOUT = 5 * 60 * 1000;
 
 type CheckoutInput = {
   listingId?: string;
@@ -190,7 +192,6 @@ export async function createCheckoutSession(
     total: amount,
     currency,
 
-    // Order lifecycle and payment lifecycle are separate.
     status: 'pending',
     paymentStatus: 'unpaid',
 
@@ -309,13 +310,13 @@ export async function createCheckoutSession(
 }
 
 /**
- * Verify Stripe payment and update order.
+ * Verify Stripe payment and safely finalize the order.
  *
  * Successful payment:
  * status = pending
  * paymentStatus = paid
  *
- * Seller will confirm the order separately.
+ * Seller confirms the order separately.
  */
 export async function markPaid(
   session: Stripe.Checkout.Session,
@@ -346,15 +347,23 @@ export async function markPaid(
 
   const orderId = order._id as ObjectId;
 
-  // Prevent duplicate processing after successful payment.
-  if (
-    order.paymentStatus === 'paid' &&
-    typeof order.paymentIntent === 'string'
-  ) {
+  // Already successfully paid: only synchronize the payment record.
+  if (order.paymentStatus === 'paid') {
+    if (
+      order.paymentIntent &&
+      order.paymentIntent !== paymentIntentId
+    ) {
+      throw new ServiceError(
+        'PaymentIntent does not match this order.',
+        400,
+      );
+    }
+
     await syncPayment(orderId);
     return;
   }
 
+  // A refunded order must never be purchased again.
   if (order.status === 'refunded') {
     await orders().updateOne(
       { _id: orderId },
@@ -417,9 +426,73 @@ export async function markPaid(
     );
   }
 
+  /*
+   * Atomic order-processing claim.
+   *
+   * Only one request can claim an unpaid pending order.
+   * A stale claim can be recovered after five minutes.
+   */
   const now = new Date();
+  const processingToken = randomUUID();
 
-  // Atomically claim the listing.
+  const staleBefore = new Date(
+    now.getTime() - PAYMENT_LOCK_TIMEOUT,
+  );
+
+  const processingClaim = await orders().updateOne(
+    {
+      _id: orderId,
+      status: 'pending',
+      paymentStatus: 'unpaid',
+      $or: [
+        { paymentProcessing: { $ne: true } },
+        { paymentProcessingAt: { $lt: staleBefore } },
+      ],
+    },
+    {
+      $set: {
+        paymentProcessing: true,
+        paymentProcessingAt: now,
+        paymentProcessingToken: processingToken,
+        paymentIntent: paymentIntentId,
+        updatedAt: now,
+      },
+    },
+  );
+
+  if (processingClaim.modifiedCount !== 1) {
+    // Another request may have completed the payment already.
+    const latestOrder = await orders().findOne({
+      _id: orderId,
+    });
+
+    if (latestOrder?.paymentStatus === 'paid') {
+      await syncPayment(orderId);
+      return;
+    }
+
+    if (latestOrder?.status === 'refunded') {
+      await syncRefundedPayment(orderId);
+      return;
+    }
+
+    // Another process is currently handling this same order.
+    if (latestOrder?.paymentProcessing === true) {
+      return;
+    }
+
+    // Do not process an order that is no longer pending/unpaid.
+    return;
+  }
+
+  /*
+   * Claim the listing only after claiming the order.
+   *
+   * If a previous attempt already claimed this listing for
+   * this same order, continue instead of issuing a refund.
+   */
+  let listingClaimed = false;
+
   const listingClaim = await listings().updateOne(
     {
       _id: order.listingId,
@@ -436,93 +509,200 @@ export async function markPaid(
     },
   );
 
-  if (listingClaim.modifiedCount !== 1) {
-    // Another order already purchased this listing.
-    const refund = await stripe.refunds.create(
-      {
-        payment_intent: paymentIntentId,
-        reason: 'duplicate',
+  if (listingClaim.modifiedCount === 1) {
+    listingClaimed = true;
+  } else {
+    const existingListing = await listings().findOne({
+      _id: order.listingId,
+      soldOrderId: orderId,
+    });
 
-        metadata: {
-          orderId: orderId.toString(),
-          reason: 'listing_already_sold',
-        },
-      },
-      {
-        idempotencyKey:
-          `bechedaw-auto-refund-${orderId.toString()}`,
-      },
-    );
-
-    if (
-      refund.status !== 'succeeded' &&
-      refund.status !== 'pending'
-    ) {
-      throw new ServiceError(
-        'The listing is unavailable and the payment refund failed.',
-        502,
-      );
+    if (existingListing) {
+      listingClaimed = true;
     }
-
-    await orders().updateOne(
-      {
-        _id: orderId,
-        status: 'pending',
-      },
-      {
-        $set: {
-          status: 'refunded',
-          paymentStatus: 'refunded',
-          paymentIntent: paymentIntentId,
-          refundId: refund.id,
-          refundAmount: refund.amount / 100,
-          refundedAt: now,
-          updatedAt: now,
-        },
-      },
-    );
-
-    await syncRefundedPayment(orderId);
-    return;
   }
 
-  // Payment is successful, but order remains pending.
+  /*
+   * Another order owns the listing.
+   * Refund this payment using a stable Stripe idempotency key.
+   */
+  if (!listingClaimed) {
+    try {
+      const refund = await stripe.refunds.create(
+        {
+          payment_intent: paymentIntentId,
+          reason: 'duplicate',
+
+          metadata: {
+            orderId: orderId.toString(),
+            reason: 'listing_already_sold',
+          },
+        },
+        {
+          idempotencyKey:
+            `bechedaw-auto-refund-${orderId.toString()}`,
+        },
+      );
+
+      if (
+        refund.status !== 'succeeded' &&
+        refund.status !== 'pending'
+      ) {
+        throw new ServiceError(
+          'The listing is unavailable and the payment refund failed.',
+          502,
+        );
+      }
+
+      const refundTime = new Date();
+
+      const refundUpdate = await orders().updateOne(
+        {
+          _id: orderId,
+          paymentProcessingToken: processingToken,
+          status: 'pending',
+          paymentStatus: 'unpaid',
+        },
+        {
+          $set: {
+            status: 'refunded',
+            paymentStatus: 'refunded',
+            paymentIntent: paymentIntentId,
+            refundId: refund.id,
+            refundAmount: refund.amount / 100,
+            refundedAt: refundTime,
+            updatedAt: refundTime,
+          },
+          $unset: {
+            paymentProcessing: '',
+            paymentProcessingAt: '',
+            paymentProcessingToken: '',
+          },
+        },
+      );
+
+      if (refundUpdate.modifiedCount !== 1) {
+        const latestOrder = await orders().findOne({
+          _id: orderId,
+        });
+
+        if (latestOrder?.status !== 'refunded') {
+          throw new ServiceError(
+            'Refund was submitted, but the order could not be synchronized.',
+            500,
+          );
+        }
+      }
+
+      await syncRefundedPayment(orderId);
+      return;
+    } catch (error) {
+      // Release our processing lock so Stripe can retry safely.
+      await orders().updateOne(
+        {
+          _id: orderId,
+          paymentProcessingToken: processingToken,
+        },
+        {
+          $unset: {
+            paymentProcessing: '',
+            paymentProcessingAt: '',
+            paymentProcessingToken: '',
+          },
+          $set: {
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      throw error;
+    }
+  }
+
+  /*
+   * The listing belongs to this order.
+   * Finalize the order atomically using our processing token.
+   */
+  const finalizedAt = new Date();
+
   const orderUpdate = await orders().updateOne(
     {
       _id: orderId,
       status: 'pending',
       paymentStatus: 'unpaid',
+      paymentProcessingToken: processingToken,
     },
     {
       $set: {
         status: 'pending',
         paymentStatus: 'paid',
         paymentIntent: paymentIntentId,
-        paidAt: now,
-        updatedAt: now,
+        paidAt: finalizedAt,
+        updatedAt: finalizedAt,
+      },
+      $unset: {
+        paymentProcessing: '',
+        paymentProcessingAt: '',
+        paymentProcessingToken: '',
       },
     },
   );
 
   if (orderUpdate.modifiedCount !== 1) {
-    // Release the listing if order finalization failed.
-    await listings().updateOne(
-      {
-        _id: order.listingId,
-        soldOrderId: orderId,
-      },
-      {
-        $set: {
-          status: 'approved',
-          updatedAt: new Date(),
+    const latestOrder = await orders().findOne({
+      _id: orderId,
+    });
+
+    if (latestOrder?.paymentStatus === 'paid') {
+      await syncPayment(orderId);
+      return;
+    }
+
+    /*
+     * Release the listing only if this request still owns
+     * the processing claim. Never release another order's listing.
+     */
+    const stillOwnsClaim = await orders().findOne({
+      _id: orderId,
+      paymentProcessingToken: processingToken,
+    });
+
+    if (stillOwnsClaim) {
+      await listings().updateOne(
+        {
+          _id: order.listingId,
+          soldOrderId: orderId,
         },
-        $unset: {
-          soldAt: '',
-          soldTo: '',
-          soldOrderId: '',
+        {
+          $set: {
+            status: 'approved',
+            updatedAt: new Date(),
+          },
+          $unset: {
+            soldAt: '',
+            soldTo: '',
+            soldOrderId: '',
+          },
         },
-      },
-    );
+      );
+
+      await orders().updateOne(
+        {
+          _id: orderId,
+          paymentProcessingToken: processingToken,
+        },
+        {
+          $unset: {
+            paymentProcessing: '',
+            paymentProcessingAt: '',
+            paymentProcessingToken: '',
+          },
+          $set: {
+            updatedAt: new Date(),
+          },
+        },
+      );
+    }
 
     throw new ServiceError(
       'Could not finalize the order. Please retry payment verification.',
@@ -530,6 +710,12 @@ export async function markPaid(
     );
   }
 
+  /*
+   * Important:
+   * If payment record synchronization fails, do not release
+   * the listing. The order is already paid. A retry will
+   * synchronize the payment record through the paid-order branch.
+   */
   await syncPayment(orderId);
 }
 
@@ -651,10 +837,22 @@ export async function markRefundedFromCharge(
         refundedAt: now,
         updatedAt: now,
       },
+      $unset: {
+        paymentProcessing: '',
+        paymentProcessingAt: '',
+        paymentProcessingToken: '',
+      },
     },
   );
 
-  await syncRefundedPayment(orderId);
+  // Also synchronize when the order was already refunded.
+  const latestOrder = await orders().findOne({
+    _id: orderId,
+  });
+
+  if (latestOrder?.status === 'refunded') {
+    await syncRefundedPayment(orderId);
+  }
 }
 
 /**

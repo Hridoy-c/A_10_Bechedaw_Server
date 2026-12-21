@@ -13,13 +13,15 @@ const listings = () => db.collection('listing');
 
 type Query = Record<string, unknown>;
 
-type TransactionStatus = 'paid' | 'pending' | 'failed' | 'refunded';
+type RefundBody = {
+  reason?: string;
+};
 
-const VALID_STATUSES: TransactionStatus[] = [
-  'paid',
+const REFUNDABLE_ORDER_STATUSES = [
   'pending',
-  'failed',
-  'refunded',
+  'confirmed',
+  'shipped',
+  'delivered',
 ];
 
 function toId(value: unknown): ObjectId | null {
@@ -33,107 +35,94 @@ function toId(value: unknown): ObjectId | null {
 }
 
 function stringValue(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
+  if (typeof value === 'string') return value.trim();
+
+  if (typeof value === 'number') return String(value);
+
+  return '';
 }
 
 function amount(value: unknown): number {
-  const number = Number(value ?? 0);
+  const result = Number(value);
 
-  return Number.isFinite(number) ? number : 0;
+  return Number.isFinite(result) ? result : 0;
 }
 
-function getPagination(query: Query) {
-  const page = Math.max(1, Math.floor(Number(query.page) || 1));
+function getPage(value: unknown, fallback: number): number {
+  const parsed = Number(value);
 
-  const limit = Math.min(
-    100,
-    Math.max(1, Math.floor(Number(query.limit) || 10)),
-  );
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return fallback;
+  }
 
-  return {
-    page,
-    limit,
-    skip: (page - 1) * limit,
+  return Math.floor(parsed);
+}
+
+function getDate(value: unknown): Date | null {
+  const text = stringValue(value);
+
+  if (!text) return null;
+
+  const date = new Date(text);
+
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function getDateFilter(query: Query): Record<string, unknown> {
+  const createdAt: Record<string, Date> = {};
+
+  const startDate = getDate(query.startDate ?? query.from);
+  const endDate = getDate(query.endDate ?? query.to);
+
+  if (startDate) {
+    createdAt.$gte = startDate;
+  }
+
+  if (endDate) {
+    endDate.setHours(23, 59, 59, 999);
+    createdAt.$lte = endDate;
+  }
+
+  return Object.keys(createdAt).length
+    ? { createdAt }
+    : {};
+}
+
+function buildTransactionFilter(query: Query): Record<string, unknown> {
+  const filter: Record<string, unknown> = {
+    ...getDateFilter(query),
   };
-}
 
-function getDateFilter(query: Query) {
-  const filter: Record<string, Date> = {};
+  const status = stringValue(query.status);
+  const method = stringValue(query.method);
+  const search = stringValue(query.search);
 
-  const from = stringValue(query.from ?? query.startDate);
-  const to = stringValue(query.to ?? query.endDate);
-
-  if (from) {
-    const date = new Date(from);
-
-    if (Number.isNaN(date.getTime())) {
-      throw new ServiceError('Invalid start date.', 400);
-    }
-
-    filter.$gte = date;
-  }
-
-  if (to) {
-    const date = new Date(to);
-
-    if (Number.isNaN(date.getTime())) {
-      throw new ServiceError('Invalid end date.', 400);
-    }
-
-    date.setHours(23, 59, 59, 999);
-    filter.$lte = date;
-  }
-
-  if (
-    filter.$gte &&
-    filter.$lte &&
-    filter.$gte > filter.$lte
-  ) {
-    throw new ServiceError(
-      'Start date cannot be after end date.',
-      400,
-    );
-  }
-
-  return Object.keys(filter).length ? filter : undefined;
-}
-
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function buildFilter(query: Query) {
-  const filter: Record<string, unknown> = {};
-
-  const status = stringValue(query.status).toLowerCase();
-  const method = stringValue(query.method).toLowerCase();
-
-  const dateFilter = getDateFilter(query);
-
-  if (status) {
-    if (!VALID_STATUSES.includes(status as TransactionStatus)) {
-      throw new ServiceError('Invalid transaction status.', 400);
-    }
-
+  if (status && status !== 'all') {
     filter.status = status;
   }
 
-  if (method) {
+  if (method && method !== 'all') {
     filter.method = method;
   }
 
-  if (dateFilter) {
-    filter.createdAt = dateFilter;
-  }
+  const buyerId = toId(query.buyerId);
+  const sellerId = toId(query.sellerId);
+  const orderId = toId(query.orderId);
 
-  const search = stringValue(query.search);
+  if (buyerId) filter.buyerId = buyerId;
+  if (sellerId) filter.sellerId = sellerId;
+  if (orderId) filter.orderId = orderId;
 
   if (search) {
-    const regex = new RegExp(escapeRegex(search), 'i');
+    const regex = new RegExp(
+      search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+      'i',
+    );
 
     filter.$or = [
       { transactionId: regex },
       { method: regex },
+      { currency: regex },
       { refundId: regex },
     ];
   }
@@ -142,52 +131,58 @@ function buildFilter(query: Query) {
 }
 
 function formatTransaction(payment: Record<string, any>) {
+  const gatewayResponse = payment.gatewayResponse ?? {};
+
   return {
-    id: payment._id?.toString(),
+    id: String(payment._id),
+    _id: String(payment._id),
 
-    transactionId: payment.transactionId ?? '',
+    transactionId: payment.transactionId ?? null,
+    orderId: payment.orderId
+      ? String(payment.orderId)
+      : null,
 
-    orderId: payment.orderId?.toString() ?? null,
+    listingId: payment.listingId
+      ? String(payment.listingId)
+      : null,
 
-    listingId: payment.listingId?.toString() ?? null,
+    buyerId: payment.buyerId
+      ? String(payment.buyerId)
+      : null,
 
-    buyerId: payment.buyerId?.toString() ?? null,
-
-    sellerId: payment.sellerId?.toString() ?? null,
+    sellerId: payment.sellerId
+      ? String(payment.sellerId)
+      : null,
 
     amount: amount(payment.amount),
-
-    currency: String(payment.currency ?? 'bdt').toUpperCase(),
-
+    currency: payment.currency ?? 'bdt',
     method: payment.method ?? 'stripe',
-
     status: payment.status ?? 'pending',
 
     refundedAmount: amount(payment.refundedAmount),
+    refundStatus: payment.refundStatus ?? null,
+    refundReason: payment.refundReason ?? null,
+    refundId: payment.refundId ?? gatewayResponse.refundId ?? null,
 
-    gatewayResponse: {
-      sessionId: payment.gatewayResponse?.sessionId ?? null,
+    gatewayResponse,
 
-      paymentIntentId:
-        payment.gatewayResponse?.paymentIntentId ?? null,
+    sessionId:
+      gatewayResponse.sessionId ??
+      payment.sessionId ??
+      null,
 
-      refundId:
-        payment.gatewayResponse?.refundId ??
-        payment.refundId ??
-        null,
-    },
+    paymentIntentId:
+      gatewayResponse.paymentIntentId ??
+      payment.paymentIntentId ??
+      (typeof payment.transactionId === 'string' &&
+      payment.transactionId.startsWith('pi_')
+        ? payment.transactionId
+        : null),
 
     paidAt: payment.paidAt ?? null,
-
     refundedAt: payment.refundedAt ?? null,
-
     createdAt: payment.createdAt ?? null,
-
     updatedAt: payment.updatedAt ?? null,
-
-    refundStatus: payment.refundStatus ?? null,
-
-    refundReason: payment.refundReason ?? null,
   };
 }
 
@@ -199,82 +194,68 @@ async function getRelatedData(payment: Record<string, any>) {
 
   const [buyer, seller, listing, order] = await Promise.all([
     buyerId ? users().findOne({ _id: buyerId }) : null,
-
     sellerId ? users().findOne({ _id: sellerId }) : null,
-
     listingId ? listings().findOne({ _id: listingId }) : null,
-
     orderId ? orders().findOne({ _id: orderId }) : null,
   ]);
 
   return {
     buyer: buyer
       ? {
-          id: buyer._id.toString(),
+          id: String(buyer._id),
           name: buyer.name ?? buyer.fullName ?? '',
           email: buyer.email ?? '',
-          image: buyer.image ?? buyer.imageUrl ?? null,
+          image: buyer.image ?? buyer.imageUrl ?? '',
         }
       : null,
 
     seller: seller
       ? {
-          id: seller._id.toString(),
+          id: String(seller._id),
           name: seller.name ?? seller.fullName ?? '',
           email: seller.email ?? '',
-          image: seller.image ?? seller.imageUrl ?? null,
+          image: seller.image ?? seller.imageUrl ?? '',
+          businessName: seller.businessName ?? '',
         }
       : null,
 
     listing: listing
       ? {
-          id: listing._id.toString(),
+          id: String(listing._id),
           title: listing.title ?? '',
-          image: Array.isArray(listing.images)
-            ? listing.images[0] ?? null
-            : null,
           price: amount(listing.price),
+          images: Array.isArray(listing.images)
+            ? listing.images
+            : [],
           status: listing.status ?? '',
         }
       : null,
 
     order: order
       ? {
-          id: order._id.toString(),
+          id: String(order._id),
           status: order.status ?? '',
           paymentStatus: order.paymentStatus ?? '',
-          delivery: order.delivery ?? null,
+          total: amount(order.total),
+          currency: order.currency ?? 'bdt',
           createdAt: order.createdAt ?? null,
-          paidAt: order.paidAt ?? null,
-          deliveredAt: order.deliveredAt ?? null,
+          delivery: order.delivery ?? null,
         }
       : null,
   };
 }
 
-function getEmptyStats() {
-  return {
-    totalTransactions: 0,
-    totalRevenue: 0,
-    totalRefunded: 0,
-    paidTransactions: 0,
-    pendingTransactions: 0,
-    failedTransactions: 0,
-    refundedTransactions: 0,
-  };
-}
-
 /**
- * GET /api/admin/transactions
- *
- * List real payment records with filters and pagination.
+ * List transactions with pagination, search and filters.
  */
 export async function listTransactions(query: Query = {}) {
-  const { page, limit, skip } = getPagination(query);
+  const page = getPage(query.page, 1);
+  const limit = Math.min(getPage(query.limit, 10), 100);
+  const skip = (page - 1) * limit;
 
-  const filter = buildFilter(query);
+  const filter = buildTransactionFilter(query);
 
-  const [documents, total, allStats] = await Promise.all([
+  const [records, total] = await Promise.all([
     payments()
       .find(filter)
       .sort({ createdAt: -1, _id: -1 })
@@ -283,91 +264,15 @@ export async function listTransactions(query: Query = {}) {
       .toArray(),
 
     payments().countDocuments(filter),
-
-    payments()
-      .aggregate([
-        { $match: filter },
-
-        {
-          $group: {
-            _id: null,
-
-            totalTransactions: { $sum: 1 },
-
-            totalRevenue: {
-              $sum: {
-                $cond: [
-                  { $eq: ['$status', 'paid'] },
-                  { $ifNull: ['$amount', 0] },
-                  0,
-                ],
-              },
-            },
-
-            totalRefunded: {
-              $sum: { $ifNull: ['$refundedAmount', 0] },
-            },
-
-            paidTransactions: {
-              $sum: {
-                $cond: [{ $eq: ['$status', 'paid'] }, 1, 0],
-              },
-            },
-
-            pendingTransactions: {
-              $sum: {
-                $cond: [{ $eq: ['$status', 'pending'] }, 1, 0],
-              },
-            },
-
-            failedTransactions: {
-              $sum: {
-                $cond: [{ $eq: ['$status', 'failed'] }, 1, 0],
-              },
-            },
-
-            refundedTransactions: {
-              $sum: {
-                $cond: [{ $eq: ['$status', 'refunded'] }, 1, 0],
-              },
-            },
-          },
-        },
-      ])
-      .toArray(),
   ]);
 
-  const data = await Promise.all(
-    documents.map(async (document) => {
-      const transaction = formatTransaction(document);
-
-      const related = await getRelatedData(document);
-
-      return {
-        ...transaction,
-        buyer: related.buyer,
-        seller: related.seller,
-        listing: related.listing,
-      };
-    }),
+  const data = records.map((payment) =>
+    formatTransaction(payment as Record<string, any>),
   );
-
-  const stats = allStats[0] ?? getEmptyStats();
 
   return {
     data,
-
-    stats: {
-      totalTransactions: stats.totalTransactions,
-      totalRevenue: stats.totalRevenue,
-      totalRefunded: stats.totalRefunded,
-      paidTransactions: stats.paidTransactions,
-      pendingTransactions: stats.pendingTransactions,
-      failedTransactions: stats.failedTransactions,
-      refundedTransactions: stats.refundedTransactions,
-    },
-
-    pageMeta: {
+    pagination: {
       page,
       limit,
       total,
@@ -379,194 +284,222 @@ export async function listTransactions(query: Query = {}) {
 }
 
 /**
- * GET /api/admin/transactions/analytics
- *
- * Daily, weekly and monthly transaction analytics.
+ * Admin transaction analytics.
  */
 export async function getAnalytics(query: Query = {}) {
-  const period = stringValue(query.period).toLowerCase();
-
-  if (
-    period &&
-    !['daily', 'weekly', 'monthly'].includes(period)
-  ) {
-    throw new ServiceError('Invalid analytics period.', 400);
-  }
-
-  const groupFormat =
-    period === 'monthly'
-      ? '%Y-%m'
-      : period === 'weekly'
-        ? '%G-W%V'
-        : '%Y-%m-%d';
-
   const dateFilter = getDateFilter(query);
 
-  const match: Record<string, unknown> = {};
-
-  if (dateFilter) {
-    match.createdAt = dateFilter;
-  }
-
-  const [series, summary] = await Promise.all([
-    payments()
-      .aggregate([
-        { $match: match },
-
-        {
-          $match: {
-            createdAt: { $type: 'date' },
-          },
-        },
-
-        {
-          $group: {
-            _id: {
-              $dateToString: {
-                format: groupFormat,
-                date: '$createdAt',
-              },
-            },
-
-            transactions: { $sum: 1 },
-
-            revenue: {
-              $sum: {
-                $cond: [
-                  { $eq: ['$status', 'paid'] },
-                  { $ifNull: ['$amount', 0] },
-                  0,
-                ],
-              },
-            },
-
-            refunded: {
-              $sum: { $ifNull: ['$refundedAmount', 0] },
+  const [statusStats, methodStats, totals, dailyStats] =
+    await Promise.all([
+      payments()
+        .aggregate([
+          { $match: dateFilter },
+          {
+            $group: {
+              _id: '$status',
+              count: { $sum: 1 },
+              amount: { $sum: '$amount' },
             },
           },
-        },
+        ])
+        .toArray(),
 
-        { $sort: { _id: 1 } },
-      ])
-      .toArray(),
+      payments()
+        .aggregate([
+          { $match: dateFilter },
+          {
+            $group: {
+              _id: '$method',
+              count: { $sum: 1 },
+              amount: { $sum: '$amount' },
+            },
+          },
+        ])
+        .toArray(),
 
-    payments()
-      .aggregate([
-        { $match: match },
+      payments()
+        .aggregate([
+          { $match: dateFilter },
+          {
+            $group: {
+              _id: null,
+              totalTransactions: { $sum: 1 },
 
-        {
-          $group: {
-            _id: null,
-
-            totalTransactions: { $sum: 1 },
-
-            totalRevenue: {
-              $sum: {
-                $cond: [
-                  { $eq: ['$status', 'paid'] },
-                  { $ifNull: ['$amount', 0] },
-                  0,
-                ],
+              totalAmount: {
+                $sum: {
+                  $cond: [
+                    { $eq: ['$status', 'paid'] },
+                    '$amount',
+                    0,
+                  ],
+                },
               },
-            },
 
-            totalRefunded: {
-              $sum: { $ifNull: ['$refundedAmount', 0] },
-            },
-
-            successfulPayments: {
-              $sum: {
-                $cond: [{ $eq: ['$status', 'paid'] }, 1, 0],
+              totalRefunded: {
+                $sum: {
+                  $cond: [
+                    { $eq: ['$status', 'refunded'] },
+                    {
+                      $ifNull: [
+                        '$refundedAmount',
+                        '$amount',
+                      ],
+                    },
+                    0,
+                  ],
+                },
               },
-            },
 
-            failedPayments: {
-              $sum: {
-                $cond: [{ $eq: ['$status', 'failed'] }, 1, 0],
+              paidCount: {
+                $sum: {
+                  $cond: [
+                    { $eq: ['$status', 'paid'] },
+                    1,
+                    0,
+                  ],
+                },
               },
-            },
 
-            pendingPayments: {
-              $sum: {
-                $cond: [{ $eq: ['$status', 'pending'] }, 1, 0],
+              pendingCount: {
+                $sum: {
+                  $cond: [
+                    { $eq: ['$status', 'pending'] },
+                    1,
+                    0,
+                  ],
+                },
               },
-            },
 
-            refundedPayments: {
-              $sum: {
-                $cond: [{ $eq: ['$status', 'refunded'] }, 1, 0],
+              failedCount: {
+                $sum: {
+                  $cond: [
+                    { $eq: ['$status', 'failed'] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+
+              refundedCount: {
+                $sum: {
+                  $cond: [
+                    { $eq: ['$status', 'refunded'] },
+                    1,
+                    0,
+                  ],
+                },
               },
             },
           },
-        },
-      ])
-      .toArray(),
-  ]);
+        ])
+        .toArray(),
 
-  const totals = summary[0] ?? {
+      payments()
+        .aggregate([
+          { $match: dateFilter },
+          {
+            $group: {
+              _id: {
+                $dateToString: {
+                  format: '%Y-%m-%d',
+                  date: '$createdAt',
+                },
+              },
+              transactions: { $sum: 1 },
+              amount: {
+                $sum: {
+                  $cond: [
+                    { $eq: ['$status', 'paid'] },
+                    '$amount',
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+          { $sort: { _id: 1 } },
+        ])
+        .toArray(),
+    ]);
+
+  const summary = totals[0] ?? {
     totalTransactions: 0,
-    totalRevenue: 0,
+    totalAmount: 0,
     totalRefunded: 0,
-    successfulPayments: 0,
-    failedPayments: 0,
-    pendingPayments: 0,
-    refundedPayments: 0,
+    paidCount: 0,
+    pendingCount: 0,
+    failedCount: 0,
+    refundedCount: 0,
   };
 
   return {
-    series: series.map((item) => ({
-      date: item._id,
-      transactions: item.transactions,
-      revenue: item.revenue,
-      refunded: item.refunded,
+    summary: {
+      totalTransactions: summary.totalTransactions ?? 0,
+      totalAmount: summary.totalAmount ?? 0,
+      totalRefunded: summary.totalRefunded ?? 0,
+      paidCount: summary.paidCount ?? 0,
+      pendingCount: summary.pendingCount ?? 0,
+      failedCount: summary.failedCount ?? 0,
+      refundedCount: summary.refundedCount ?? 0,
+    },
+
+    statusStats: statusStats.map((item) => ({
+      status: item._id ?? 'unknown',
+      count: item.count ?? 0,
+      amount: item.amount ?? 0,
     })),
 
-    summary: totals,
+    methodStats: methodStats.map((item) => ({
+      method: item._id ?? 'unknown',
+      count: item.count ?? 0,
+      amount: item.amount ?? 0,
+    })),
+
+    dailyStats: dailyStats.map((item) => ({
+      date: item._id,
+      transactions: item.transactions ?? 0,
+      amount: item.amount ?? 0,
+    })),
   };
 }
 
 /**
- * GET /api/admin/transactions/:id
- *
- * Get transaction details and related records.
+ * Get one transaction with buyer, seller, listing and order details.
  */
 export async function getTransaction(id: string) {
-  const value = stringValue(id);
+  const paymentId = toId(id);
 
-  if (!value) {
-    throw new ServiceError('Transaction ID is required.', 400);
+  if (!paymentId) {
+    throw new ServiceError('Invalid transaction ID.', 400);
   }
 
-  const objectId = toId(value);
-
-  const filter: Record<string, unknown> = objectId
-    ? {
-        $or: [
-          { _id: objectId },
-          { transactionId: value },
-        ],
-      }
-    : {
-        transactionId: value,
-      };
-
-  const payment = await payments().findOne(filter);
+  const payment = await payments().findOne({
+    _id: paymentId,
+  });
 
   if (!payment) {
     throw new ServiceError('Transaction not found.', 404);
   }
 
-  const transaction = formatTransaction(payment);
+  const formatted = formatTransaction(
+    payment as Record<string, any>,
+  );
 
-  const related = await getRelatedData(payment);
+  const related = await getRelatedData(
+    payment as Record<string, any>,
+  );
 
   let stripeDetails: Record<string, unknown> | null = null;
 
+  const gatewayResponse = payment.gatewayResponse ?? {};
+
   const paymentIntentId =
-    typeof payment.transactionId === 'string' &&
+    gatewayResponse.paymentIntentId ??
+    payment.paymentIntentId ??
+    (typeof payment.transactionId === 'string' &&
     payment.transactionId.startsWith('pi_')
       ? payment.transactionId
-      : payment.gatewayResponse?.paymentIntentId;
+      : null);
 
   if (
     payment.method === 'stripe' &&
@@ -578,75 +511,69 @@ export async function getTransaction(id: string) {
 
       const intent = await stripe.paymentIntents.retrieve(
         paymentIntentId,
-        {
-          expand: ['latest_charge'],
-        },
       );
 
-      const latestCharge = intent.latest_charge;
-
-      const charge =
-        latestCharge && typeof latestCharge !== 'string'
-          ? (latestCharge as Stripe.Charge)
-          : null;
-
       stripeDetails = {
-        paymentIntentId: intent.id,
-        paymentIntentStatus: intent.status,
-        paymentMethodTypes: intent.payment_method_types,
-        receiptUrl: charge?.receipt_url ?? null,
-        chargeId: charge?.id ?? null,
-        amountReceived: intent.amount_received,
+        id: intent.id,
+        status: intent.status,
+        amount: intent.amount,
         currency: intent.currency,
+        created: intent.created,
+        receiptEmail: intent.receipt_email,
+        latestCharge:
+          typeof intent.latest_charge === 'string'
+            ? intent.latest_charge
+            : intent.latest_charge?.id ?? null,
       };
     } catch {
+      // Keep the local transaction available if Stripe lookup fails.
       stripeDetails = null;
     }
   }
 
   return {
-    transaction: {
-      ...transaction,
-      ...related,
-      stripeDetails,
-    },
+    ...formatted,
+    ...related,
+    stripeDetails,
   };
 }
 
 /**
- * POST /api/admin/transactions/:id/refund
+ * Admin full refund.
  *
- * Full Stripe refund with duplicate protection.
+ * A paid order can still have status=pending.
+ * Payment status is the source of truth for refund eligibility.
  */
 export async function refundTransaction(
   id: string,
   adminId: string,
-  body: Query = {},
+  body: RefundBody = {},
 ) {
-  if (!stringValue(adminId)) {
-    throw new ServiceError('Admin authentication required.', 401);
+  const paymentId = toId(id);
+  const adminObjectId = toId(adminId);
+
+  if (!paymentId) {
+    throw new ServiceError('Invalid transaction ID.', 400);
   }
 
-  const value = stringValue(id);
-
-  if (!value) {
-    throw new ServiceError('Transaction ID is required.', 400);
+  if (!adminObjectId) {
+    throw new ServiceError('Invalid administrator account.', 401);
   }
 
-  const objectId = toId(value);
+  const admin = await users().findOne({
+    _id: adminObjectId,
+  });
 
-  const filter: Record<string, unknown> = objectId
-    ? {
-        $or: [
-          { _id: objectId },
-          { transactionId: value },
-        ],
-      }
-    : {
-        transactionId: value,
-      };
+  if (!admin || admin.role !== 'admin') {
+    throw new ServiceError(
+      'Only administrators can refund transactions.',
+      403,
+    );
+  }
 
-  const payment = await payments().findOne(filter);
+  const payment = await payments().findOne({
+    _id: paymentId,
+  });
 
   if (!payment) {
     throw new ServiceError('Transaction not found.', 404);
@@ -654,7 +581,7 @@ export async function refundTransaction(
 
   if (payment.status === 'refunded') {
     throw new ServiceError(
-      'This transaction is already refunded.',
+      'This transaction has already been refunded.',
       409,
     );
   }
@@ -668,16 +595,20 @@ export async function refundTransaction(
 
   if (payment.method !== 'stripe') {
     throw new ServiceError(
-      'Refund is not supported for this payment method.',
+      'Refund is currently supported only for Stripe payments.',
       400,
     );
   }
 
+  const gatewayResponse = payment.gatewayResponse ?? {};
+
   const paymentIntentId =
-    typeof payment.transactionId === 'string' &&
+    gatewayResponse.paymentIntentId ??
+    payment.paymentIntentId ??
+    (typeof payment.transactionId === 'string' &&
     payment.transactionId.startsWith('pi_')
       ? payment.transactionId
-      : payment.gatewayResponse?.paymentIntentId;
+      : null);
 
   if (
     typeof paymentIntentId !== 'string' ||
@@ -693,7 +624,7 @@ export async function refundTransaction(
 
   if (!orderId) {
     throw new ServiceError(
-      'Linked order was not found.',
+      'The order associated with this payment was not found.',
       404,
     );
   }
@@ -703,13 +634,14 @@ export async function refundTransaction(
   });
 
   if (!order) {
-    throw new ServiceError('Linked order was not found.', 404);
+    throw new ServiceError('Associated order not found.', 404);
   }
 
   if (
-    !['paid', 'confirmed', 'shipped', 'delivered'].includes(
+    !REFUNDABLE_ORDER_STATUSES.includes(
       String(order.status),
-    )
+    ) ||
+    order.paymentStatus !== 'paid'
   ) {
     throw new ServiceError(
       'This order is not eligible for a refund.',
@@ -717,177 +649,211 @@ export async function refundTransaction(
     );
   }
 
-  const now = new Date();
+  const reason = stringValue(body.reason).slice(0, 500);
 
-  // Atomically claim the refund.
+  /*
+   * Atomic refund claim prevents two administrators or
+   * repeated requests from creating duplicate refunds.
+   */
   const claim = await payments().updateOne(
     {
-      _id: payment._id,
+      _id: paymentId,
       status: 'paid',
-      refundStatus: {
-        $nin: ['processing', 'succeeded', 'pending'],
-      },
+      refundStatus: { $nin: ['processing', 'pending', 'succeeded'] },
     },
     {
       $set: {
         refundStatus: 'processing',
-        refundRequestedAt: now,
-        refundRequestedBy: adminId,
-        updatedAt: now,
+        refundReason: reason,
+        refundRequestedBy: adminObjectId,
+        refundRequestedAt: new Date(),
+        updatedAt: new Date(),
       },
     },
   );
 
   if (claim.modifiedCount !== 1) {
     throw new ServiceError(
-      'A refund is already processing or has been completed.',
+      'A refund is already being processed or this transaction is no longer refundable.',
       409,
     );
   }
 
-  const reason = stringValue(body.reason);
+  const stripe = getStripe();
 
-  let refund: Stripe.Refund;
-
-  // Stripe request is kept separate from database updates.
-  // A database error after Stripe succeeds must not mark
-  // the refund as failed.
   try {
-    const stripe = getStripe();
-
-    refund = await stripe.refunds.create(
+    const refund: Stripe.Refund = await stripe.refunds.create(
       {
         payment_intent: paymentIntentId,
-
+        reason: 'requested_by_customer',
         metadata: {
-          adminId,
+          paymentId: paymentId.toString(),
           orderId: orderId.toString(),
-          adminReason: reason.slice(0, 500),
+          adminId: adminObjectId.toString(),
+          reason,
         },
       },
       {
         idempotencyKey:
-          `bechedaw-admin-refund-${payment._id.toString()}`,
+          `bechedaw-admin-refund-${paymentId.toString()}`,
       },
     );
-  } catch (error) {
-    await payments().updateOne(
-      {
-        _id: payment._id,
-        refundStatus: 'processing',
-      },
-      {
-        $set: {
-          refundStatus: 'failed',
-          refundError: error instanceof Error
-            ? error.message.slice(0, 500)
-            : 'Stripe refund request failed.',
-          updatedAt: new Date(),
+
+    const now = new Date();
+
+    if (
+      refund.status === 'pending' ||
+      refund.status === 'requires_action'
+    ) {
+      await payments().updateOne(
+        {
+          _id: paymentId,
+          refundStatus: 'processing',
         },
-      },
-    );
+        {
+          $set: {
+            refundStatus: 'pending',
+            refundId: refund.id,
+            refundAmount: refund.amount / 100,
+            updatedAt: now,
+          },
+        },
+      );
 
-    throw new ServiceError(
-      `Refund failed: ${
-        error instanceof Error
-          ? error.message
-          : 'Unknown Stripe error.'
-      }`,
-      502,
-    );
-  }
+      return {
+        success: true,
+        message: 'Refund request submitted and is pending.',
+        refundStatus: refund.status,
+        refundId: refund.id,
+      };
+    }
 
-  const completedAt = new Date();
+    if (refund.status !== 'succeeded') {
+      await payments().updateOne(
+        {
+          _id: paymentId,
+          refundStatus: 'processing',
+        },
+        {
+          $set: {
+            refundStatus: 'failed',
+            refundId: refund.id,
+            updatedAt: now,
+          },
+        },
+      );
 
-  // Stripe can return pending or requires_action.
-  // Keep the payment marked paid until Stripe confirms refund.
-  if (refund.status !== 'succeeded') {
+      throw new ServiceError(
+        'Stripe did not complete the refund.',
+        502,
+      );
+    }
+
+    /*
+     * Synchronize the payment record.
+     */
     await payments().updateOne(
       {
-        _id: payment._id,
+        _id: paymentId,
         refundStatus: 'processing',
       },
       {
         $set: {
-          refundStatus: refund.status ?? 'pending',
+          status: 'refunded',
+          refundStatus: 'succeeded',
           refundId: refund.id,
-          updatedAt: completedAt,
+          refundedAmount: refund.amount / 100,
+          refundReason: reason,
+          refundedAt: now,
+          refundedBy: adminObjectId,
+          updatedAt: now,
+
           gatewayResponse: {
-            ...(payment.gatewayResponse ?? {}),
+            ...gatewayResponse,
             refundId: refund.id,
+            refundStatus: refund.status,
             paymentIntentId,
           },
         },
       },
     );
 
-    return {
-      success: false,
-      message: 'Refund has been submitted and is awaiting confirmation.',
-      refund: {
-        id: refund.id,
-        status: refund.status,
-      },
-    };
-  }
-
-  const refundedAmount = refund.amount / 100;
-
-  // Update payment and preserve existing gateway response fields.
-  await payments().updateOne(
-    {
-      _id: payment._id,
-      refundStatus: 'processing',
-    },
-    {
-      $set: {
-        status: 'refunded',
-        refundStatus: 'succeeded',
-        refundId: refund.id,
-        refundedAmount,
-        refundedAt: completedAt,
-        refundReason: reason || null,
-        refundedBy: adminId,
-        updatedAt: completedAt,
-        gatewayResponse: {
-          ...(payment.gatewayResponse ?? {}),
-          refundId: refund.id,
-          paymentIntentId,
+    /*
+     * Synchronize the order.
+     *
+     * pending + paid is a valid successful-payment state.
+     */
+    const orderUpdate = await orders().updateOne(
+      {
+        _id: orderId,
+        paymentStatus: 'paid',
+        status: {
+          $in: REFUNDABLE_ORDER_STATUSES,
         },
       },
-    },
-  );
-
-  // Update the linked order as well.
-  await orders().updateOne(
-    {
-      _id: orderId,
-      status: {
-        $in: ['paid', 'confirmed', 'shipped', 'delivered'],
+      {
+        $set: {
+          status: 'refunded',
+          paymentStatus: 'refunded',
+          refundId: refund.id,
+          refundAmount: refund.amount / 100,
+          refundedAt: now,
+          refundedBy: adminObjectId,
+          updatedAt: now,
+        },
       },
-    },
-    {
-      $set: {
-        status: 'refunded',
-        paymentStatus: 'refunded',
-        refundId: refund.id,
-        refundAmount: refundedAmount,
-        refundedAt: completedAt,
-        refundedBy: adminId,
-        updatedAt: completedAt,
-      },
-    },
-  );
+    );
 
-  return {
-    success: true,
-    message: 'Payment refunded successfully.',
-    refund: {
-      id: refund.id,
-      status: refund.status,
-      amount: refundedAmount,
-      currency: refund.currency.toUpperCase(),
-      createdAt: completedAt,
-    },
-  };
+    if (orderUpdate.modifiedCount !== 1) {
+      const latestOrder = await orders().findOne({
+        _id: orderId,
+      });
+
+      if (latestOrder?.paymentStatus !== 'refunded') {
+        throw new ServiceError(
+          'Stripe refund succeeded, but the order record could not be synchronized. Check the transaction before retrying.',
+          500,
+        );
+      }
+    }
+
+    return {
+      success: true,
+      message: 'Transaction refunded successfully.',
+      refundStatus: refund.status,
+      refundId: refund.id,
+      refundedAmount: refund.amount / 100,
+      transactionId: payment.transactionId,
+      orderId: orderId.toString(),
+    };
+  } catch (error) {
+    /*
+     * Do not overwrite a successful or pending refund.
+     * A Stripe refund may already have been submitted.
+     */
+    const latestPayment = await payments().findOne({
+      _id: paymentId,
+    });
+
+    if (latestPayment?.refundStatus === 'processing') {
+      await payments().updateOne(
+        {
+          _id: paymentId,
+          refundStatus: 'processing',
+        },
+        {
+          $set: {
+            refundStatus: 'failed',
+            refundError:
+              error instanceof Error
+                ? error.message
+                : 'Unknown refund error',
+            updatedAt: new Date(),
+          },
+        },
+      );
+    }
+
+    throw error;
+  }
 }

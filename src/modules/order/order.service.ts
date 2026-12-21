@@ -240,20 +240,35 @@ export async function listMySales(
  *
  * PATCH /api/orders/sales/:id/confirm
  */
+/**
+ * Seller confirms a paid pending order.
+ *
+ * PATCH /api/orders/sales/:id/confirm
+ */
 export async function confirmOrderBySeller(
   sellerId: string,
   orderIdText: string,
 ) {
   const orderId = toObjectId(orderIdText);
-
   const now = new Date();
+
+  // Support both string and ObjectId seller IDs.
+  const sellerConditions: Document[] = [
+    { sellerId },
+  ];
+
+  if (ObjectId.isValid(sellerId)) {
+    sellerConditions.push({
+      sellerId: new ObjectId(sellerId),
+    });
+  }
 
   const result = await orders().updateOne(
     {
       _id: orderId,
-      sellerId,
       status: 'pending',
       paymentStatus: 'paid',
+      $or: sellerConditions,
     },
     {
       $set: {
@@ -281,31 +296,43 @@ export async function confirmOrderBySeller(
     }
 
     if (existing.status === 'confirmed') {
-      return { order: toOrder(existing) };
+      return {
+        order: toOrder(existing),
+      };
     }
 
     if (existing.paymentStatus !== 'paid') {
       throw new ServiceError(
-        'This order has not been paid yet.',
+        `This order cannot be confirmed because payment status is "${existing.paymentStatus ?? 'unpaid'}".`,
+        409,
+      );
+    }
+
+    if (existing.status !== 'pending') {
+      throw new ServiceError(
+        `This order cannot be confirmed because its current status is "${existing.status}". Only pending orders can be confirmed.`,
         409,
       );
     }
 
     throw new ServiceError(
-      'This order cannot be confirmed in its current status.',
+      'Could not confirm this order. Please refresh and try again.',
       409,
     );
   }
 
-  const updated = await orders().findOne({ _id: orderId });
+  const updated = await orders().findOne({
+    _id: orderId,
+  });
 
   if (!updated) {
     throw new ServiceError('Order not found.', 404);
   }
 
-  return { order: toOrder(updated) };
+  return {
+    order: toOrder(updated),
+  };
 }
-
 /**
  * Seller marks a confirmed order as shipped.
  *
