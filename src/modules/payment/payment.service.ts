@@ -1,319 +1,776 @@
-import { ObjectId, type Document } from 'mongodb';
-import type Stripe from 'stripe';
-import { db } from '../../config/db.ts';
-import { ServiceError, str } from '../../lib/admin-helpers.ts';
-import { getStripe } from '../../lib/stripe.ts';
-import type { AuthenticatedUser } from '../../middleware/require-auth.ts';
-import { orders } from '../order/order.service.ts';
 
+import { ObjectId } from 'mongodb';
+import type Stripe from 'stripe';
+
+import { db } from '../../config/db.ts';
+import { ServiceError } from '../../lib/admin-helpers.ts';
+import { getStripe } from '../../lib/stripe.ts';
+
+import {
+  syncPayment,
+  syncRefundedPayment,
+  recordFailedPayment,
+} from './payment.record.ts';
+
+const orders = () => db.collection('order');
 const listings = () => db.collection('listing');
 const users = () => db.collection('user');
+const webhookEvents = () => db.collection('stripeWebhookEvents');
 
-const CURRENCY = (process.env.STRIPE_CURRENCY ?? 'bdt').toLowerCase();
-const CLIENT_URL = (process.env.CLIENT_URL ?? 'http://localhost:3000').replace(/\/$/, '');
+const CLIENT_URL = (
+  process.env.CLIENT_URL ?? 'http://localhost:3000'
+).replace(/\/+$/, '');
 
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const BD_PHONE = /^(?:\+?88)?01[3-9]\d{8}$/;
+const WEBHOOK_LOCK_TIMEOUT = 5 * 60 * 1000;
 
-function text(value: unknown, name: string, min: number, max: number) {
-  const v = str(value);
-  if (!v || v.length < min) throw new ServiceError(`${name} is required.`, 400);
-  if (v.length > max) throw new ServiceError(`${name} must be at most ${max} characters.`, 400);
-  return v;
-}
-
-function parseDelivery(raw: unknown) {
-  if (!raw || typeof raw !== 'object') throw new ServiceError('Delivery details are required.', 400);
-  const d = raw as Record<string, unknown>;
-
-  const email = text(d.email, 'Email', 3, 120);
-  if (!EMAIL.test(email)) throw new ServiceError('Enter a valid email address.', 400);
-
-  const phone = text(d.phone, 'Phone number', 5, 20).replace(/[\s-]/g, '');
-  if (!BD_PHONE.test(phone)) throw new ServiceError('Enter a valid Bangladeshi mobile number.', 400);
-
-  const instructions = typeof d.instructions === 'string' ? d.instructions.trim() : '';
-  if (instructions.length > 300) {
-    throw new ServiceError('Instructions must be at most 300 characters.', 400);
-  }
-
-  return {
-    fullName: text(d.fullName, 'Full name', 2, 80),
-    email,
-    phone,
-    division: text(d.division, 'Division', 2, 40),
-    district: text(d.district, 'District', 2, 40),
-    area: text(d.area, 'Area', 2, 80),
-    address: text(d.address, 'Address', 10, 200),
-    instructions: instructions || null,
+type CheckoutInput = {
+  listingId?: string;
+  delivery?: {
+    name?: string;
+    phone?: string;
+    address?: string;
+    city?: string;
+    postalCode?: string;
+    note?: string;
   };
+};
+
+function getObjectId(value: unknown): ObjectId | null {
+  if (value instanceof ObjectId) return value;
+
+  if (typeof value !== 'string' || !ObjectId.isValid(value)) {
+    return null;
+  }
+
+  return new ObjectId(value);
 }
 
-/* POST /api/payments/checkout-session */
-export async function createCheckoutSession(user: AuthenticatedUser, body: Record<string, unknown>) {
-  if (user.role === 'admin') throw new ServiceError('Admin accounts cannot place orders.', 403);
-
-  const listingIdText = str(body.listingId);
-  if (!listingIdText || !ObjectId.isValid(listingIdText)) {
-    throw new ServiceError('Listing not found.', 404);
-  }
-  const delivery = parseDelivery(body.delivery);
-
-  // The price ALWAYS comes from the database, never from the browser.
-  const listing = await listings().findOne({ _id: new ObjectId(listingIdText) });
-  if (!listing || listing.status !== 'approved') {
-    throw new ServiceError('This item is no longer available.', 409);
-  }
-  if (String(listing.sellerId) === user.id) {
-    throw new ServiceError("You can't buy your own listing.", 400);
+function getPaymentIntentId(
+  session: Stripe.Checkout.Session,
+): string | null {
+  if (typeof session.payment_intent === 'string') {
+    return session.payment_intent;
   }
 
-  const seller = ObjectId.isValid(String(listing.sellerId))
-    ? await users().findOne(
-        { _id: new ObjectId(String(listing.sellerId)) },
-        { projection: { banned: 1, sellerSuspended: 1 } },
-      )
-    : null;
-  if (!seller || seller.banned || seller.sellerSuspended) {
-    throw new ServiceError('This seller is currently unavailable.', 409);
+  return session.payment_intent?.id ?? null;
+}
+
+function getStripeAmount(amount: unknown): number {
+  const value = Number(amount);
+
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new ServiceError('Invalid listing price.', 400);
   }
 
-  const price = Number(listing.price ?? 0);
-  if (!Number.isFinite(price) || price <= 0) {
-    throw new ServiceError('This listing has an invalid price.', 409);
+  return Math.round(value * 100);
+}
+
+function getCurrency(value: unknown): string {
+  const currency = String(value ?? 'bdt').toLowerCase();
+
+  if (!/^[a-z]{3}$/.test(currency)) {
+    throw new ServiceError('Invalid payment currency.', 400);
   }
 
-  const images = Array.isArray(listing.images) ? listing.images : [];
-  const image = images.find((v): v is string => typeof v === 'string') ?? null;
+  return currency;
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: number }).code === 11000
+  );
+}
+
+/**
+ * Create Stripe Checkout Session and pending order.
+ */
+export async function createCheckoutSession(
+  user: { id: string; email?: string; name?: string },
+  input: CheckoutInput,
+) {
+  if (!user?.id) {
+    throw new ServiceError('Authentication required.', 401);
+  }
+
+  const buyerId = getObjectId(user.id);
+
+  if (!buyerId) {
+    throw new ServiceError('Invalid user account.', 400);
+  }
+
+  const listingId = getObjectId(input?.listingId);
+
+  if (!listingId) {
+    throw new ServiceError('Invalid listing ID.', 400);
+  }
+
+  const buyer = await users().findOne({ _id: buyerId });
+
+  if (!buyer) {
+    throw new ServiceError('User account not found.', 404);
+  }
+
+  if (buyer.isBanned) {
+    throw new ServiceError('Your account has been restricted.', 403);
+  }
+
+  if (String(buyer.role) === 'admin') {
+    throw new ServiceError(
+      'Admin accounts cannot purchase listings.',
+      403,
+    );
+  }
+
+  const listing = await listings().findOne({
+    _id: listingId,
+    status: 'approved',
+  });
+
+  if (!listing) {
+    throw new ServiceError(
+      'This listing is unavailable or has already been sold.',
+      404,
+    );
+  }
+
+  const sellerId = getObjectId(listing.sellerId);
+
+  if (!sellerId) {
+    throw new ServiceError('Listing seller is invalid.', 400);
+  }
+
+  if (sellerId.equals(buyerId)) {
+    throw new ServiceError(
+      'You cannot purchase your own listing.',
+      400,
+    );
+  }
+
+  const seller = await users().findOne({ _id: sellerId });
+
+  if (
+    !seller ||
+    seller.isBanned ||
+    seller.sellerSuspended ||
+    seller.sellerStatus !== 'approved'
+  ) {
+    throw new ServiceError(
+      'This seller is not currently allowed to sell.',
+      403,
+    );
+  }
+
+  const amount = Number(listing.price);
+  const unitAmount = getStripeAmount(amount);
+  const currency = getCurrency(listing.currency ?? 'bdt');
+
+  const delivery = input.delivery ?? {};
+
+  if (
+    !delivery.name?.trim() ||
+    !delivery.phone?.trim() ||
+    !delivery.address?.trim()
+  ) {
+    throw new ServiceError(
+      'Name, phone number and delivery address are required.',
+      400,
+    );
+  }
 
   const now = new Date();
-  const order: Document = {
-    _id: new ObjectId(),
-    listingId: listing._id,
-    sellerId: new ObjectId(String(listing.sellerId)),
-    buyerId: new ObjectId(user.id),
-    userId: new ObjectId(user.id), // existing admin screens also look up by userId
-    title: String(listing.title ?? 'Listing'),
-    image,
-    total: price,
-    currency: CURRENCY,
+
+  const orderDocument = {
+    buyerId,
+    sellerId,
+    listingId,
+
+    total: amount,
+    currency,
+
+    // Order lifecycle and payment lifecycle are separate.
     status: 'pending',
-    delivery,
-    stripeSessionId: null,
-    paymentIntent: null,
+    paymentStatus: 'unpaid',
+
+    method: 'stripe',
+
+    delivery: {
+      name: delivery.name.trim(),
+      phone: delivery.phone.trim(),
+      address: delivery.address.trim(),
+      city: delivery.city?.trim() ?? '',
+      postalCode: delivery.postalCode?.trim() ?? '',
+      note: delivery.note?.trim() ?? '',
+    },
+
+    stripeSessionId: null as string | null,
+    paymentIntent: null as string | null,
+
     createdAt: now,
     updatedAt: now,
   };
-  await orders().insertOne(order);
+
+  const orderResult = await orders().insertOne(orderDocument);
+  const orderId = orderResult.insertedId;
 
   try {
-    const session = await getStripe().checkout.sessions.create({
-      mode: 'payment',
-      customer_email: delivery.email,
-      line_items: [
-        {
-          quantity: 1,
-          price_data: {
-            currency: CURRENCY,
-            unit_amount: Math.round(price * 100),
-            product_data: {
-              name: order.title as string,
-              ...(image?.startsWith('https://') ? { images: [image] } : {}),
+    const stripe = getStripe();
+
+    const image =
+      Array.isArray(listing.images) &&
+      typeof listing.images[0] === 'string' &&
+      /^https?:\/\//i.test(listing.images[0])
+        ? [listing.images[0]]
+        : undefined;
+
+    const session = await stripe.checkout.sessions.create(
+      {
+        mode: 'payment',
+
+        customer_email:
+          typeof buyer.email === 'string'
+            ? buyer.email
+            : user.email,
+
+        line_items: [
+          {
+            quantity: 1,
+
+            price_data: {
+              currency,
+              unit_amount: unitAmount,
+
+              product_data: {
+                name: String(listing.title ?? 'Bechedaw Listing'),
+
+                description: String(
+                  listing.description ?? 'Marketplace purchase',
+                ).slice(0, 500),
+
+                ...(image ? { images: image } : {}),
+              },
             },
           },
-        },
-      ],
-      metadata: { orderId: String(order._id), listingId: String(listing._id), buyerId: user.id },
-      success_url: `${CLIENT_URL}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${CLIENT_URL}/checkout/${listing._id}?canceled=true`,
-    });
+        ],
 
-    if (!session.url) throw new ServiceError('Stripe did not return a payment link.', 502);
+        metadata: {
+          orderId: orderId.toString(),
+          listingId: listingId.toString(),
+          buyerId: buyerId.toString(),
+          sellerId: sellerId.toString(),
+        },
+
+        payment_intent_data: {
+          metadata: {
+            orderId: orderId.toString(),
+            listingId: listingId.toString(),
+            buyerId: buyerId.toString(),
+            sellerId: sellerId.toString(),
+          },
+        },
+
+        success_url:
+          `${CLIENT_URL}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
+
+        cancel_url:
+          `${CLIENT_URL}/checkout/${listingId.toString()}?canceled=true`,
+      },
+      {
+        idempotencyKey: `bechedaw-checkout-${orderId.toString()}`,
+      },
+    );
 
     await orders().updateOne(
-      { _id: order._id },
-      { $set: { stripeSessionId: session.id, updatedAt: new Date() } },
+      { _id: orderId },
+      {
+        $set: {
+          stripeSessionId: session.id,
+          updatedAt: new Date(),
+        },
+      },
     );
-    return { url: session.url };
+
+    return {
+      orderId: orderId.toString(),
+      sessionId: session.id,
+      checkoutUrl: session.url,
+    };
   } catch (error) {
-    await orders().deleteOne({ _id: order._id });
-    if (error instanceof ServiceError) throw error;
-    console.error('[payment] stripe session failed', error);
-    throw new ServiceError('Could not start payment. Please try again.', 502);
+    await orders().deleteOne({
+      _id: orderId,
+      status: 'pending',
+      paymentStatus: 'unpaid',
+    });
+
+    throw error;
   }
 }
 
-/* ------------------------------- webhook ------------------------------- */
-
-const LOCK_MS = 2 * 60_000;
-
-async function releaseLock(orderId: ObjectId) {
-  await orders().updateOne({ _id: orderId }, { $unset: { settleLock: '' } });
-}
-
-async function markPaid(session: Stripe.Checkout.Session) {
-  if (session.payment_status !== 'paid') return;
-
-  const order = await orders().findOne({ stripeSessionId: session.id });
-  if (!order) {
-    console.error('[webhook] no order for session', session.id);
+/**
+ * Verify Stripe payment and update order.
+ *
+ * Successful payment:
+ * status = pending
+ * paymentStatus = paid
+ *
+ * Seller will confirm the order separately.
+ */
+export async function markPaid(
+  session: Stripe.Checkout.Session,
+): Promise<void> {
+  if (session.payment_status !== 'paid') {
     return;
   }
 
-  // Only pending orders are processed. paid / delivered / refunded / cancelled = nothing to do.
-  if (order.status !== 'pending') return;
+  const order = await orders().findOne({
+    stripeSessionId: session.id,
+  });
 
-  // What Stripe charged must match what we stored.
-  const expected = Math.round(Number(order.total ?? 0) * 100);
-  const sameCurrency =
-    String(session.currency ?? '').toLowerCase() === String(order.currency ?? '').toLowerCase();
-  if (session.amount_total !== expected || !sameCurrency) {
-    console.error('[webhook] amount/currency mismatch', {
-      orderId: String(order._id),
-      expected,
-      got: session.amount_total,
-      currency: session.currency,
-    });
-    await orders().updateOne(
-      { _id: order._id },
-      { $set: { paymentMismatch: true, updatedAt: new Date() } },
+  if (!order) {
+    throw new ServiceError(
+      'Order not found for this payment.',
+      404,
     );
-    return; // needs a manual look; do not mark paid, do not retry forever
   }
 
-  const paymentIntent =
-    typeof session.payment_intent === 'string'
-      ? session.payment_intent
-      : (session.payment_intent?.id ?? null);
+  const paymentIntentId = getPaymentIntentId(session);
 
-  // Atomic claim: the webhook, a retry and syncCheckoutSession can run together,
-  // but only ONE of them gets past this point (a stale lock from a crash can be re-claimed).
+  if (!paymentIntentId) {
+    throw new ServiceError(
+      'Stripe PaymentIntent is missing.',
+      400,
+    );
+  }
+
+  const orderId = order._id as ObjectId;
+
+  // Prevent duplicate processing after successful payment.
+  if (
+    order.paymentStatus === 'paid' &&
+    typeof order.paymentIntent === 'string'
+  ) {
+    await syncPayment(orderId);
+    return;
+  }
+
+  if (order.status === 'refunded') {
+    await orders().updateOne(
+      { _id: orderId },
+      {
+        $set: {
+          paymentIntent: paymentIntentId,
+          paymentStatus: 'refunded',
+          updatedAt: new Date(),
+        },
+      },
+    );
+
+    await syncRefundedPayment(orderId);
+    return;
+  }
+
+  if (order.status !== 'pending') {
+    return;
+  }
+
+  const expectedAmount = getStripeAmount(order.total);
+  const expectedCurrency = getCurrency(order.currency);
+
+  if (
+    session.amount_total !== expectedAmount ||
+    session.currency?.toLowerCase() !== expectedCurrency
+  ) {
+    await orders().updateOne(
+      { _id: orderId },
+      {
+        $set: {
+          paymentMismatch: true,
+          paymentMismatchAt: new Date(),
+          updatedAt: new Date(),
+        },
+      },
+    );
+
+    throw new ServiceError(
+      'Payment amount or currency does not match the order.',
+      400,
+    );
+  }
+
+  const stripe = getStripe();
+
+  // Verify PaymentIntent directly with Stripe.
+  const paymentIntent = await stripe.paymentIntents.retrieve(
+    paymentIntentId,
+  );
+
+  if (
+    paymentIntent.status !== 'succeeded' ||
+    paymentIntent.amount !== expectedAmount ||
+    paymentIntent.currency.toLowerCase() !== expectedCurrency
+  ) {
+    throw new ServiceError(
+      'Stripe payment could not be verified.',
+      400,
+    );
+  }
+
   const now = new Date();
-  const claimed = await orders().findOneAndUpdate(
+
+  // Atomically claim the listing.
+  const listingClaim = await listings().updateOne(
     {
-      _id: order._id,
-      status: 'pending',
-      $or: [
-        { settleLock: { $exists: false } },
-        { settleLock: null },
-        { settleLock: { $lt: new Date(now.getTime() - LOCK_MS) } },
-      ],
+      _id: order.listingId,
+      status: 'approved',
     },
-    { $set: { settleLock: now, paymentIntent, updatedAt: now } },
+    {
+      $set: {
+        status: 'sold',
+        soldAt: now,
+        soldTo: order.buyerId,
+        soldOrderId: orderId,
+        updatedAt: now,
+      },
+    },
   );
-  if (!claimed) return; // someone else is already settling this order
 
-  // Atomic: only ONE buyer can flip approved -> sold.
-  const listingClaim = await listings().findOneAndUpdate(
-    { _id: order.listingId, status: 'approved' },
-    { $set: { status: 'sold', soldAt: now, soldOrderId: order._id, updatedAt: now } },
-  );
+  if (listingClaim.modifiedCount !== 1) {
+    // Another order already purchased this listing.
+    const refund = await stripe.refunds.create(
+      {
+        payment_intent: paymentIntentId,
+        reason: 'duplicate',
 
-  // A crash after the listing flipped but before the order was saved: this same order owns the sale.
-  const ownsSale =
-    Boolean(listingClaim) ||
-    Boolean(await listings().findOne({ _id: order.listingId, soldOrderId: order._id }, { projection: { _id: 1 } }));
+        metadata: {
+          orderId: orderId.toString(),
+          reason: 'listing_already_sold',
+        },
+      },
+      {
+        idempotencyKey:
+          `bechedaw-auto-refund-${orderId.toString()}`,
+      },
+    );
 
-  if (!ownsSale) {
-    // Someone else bought it first: give the money back.
-    if (!paymentIntent) {
-      console.error('[webhook] no payment intent to refund for order', String(order._id));
-      await releaseLock(order._id);
-      return;
-    }
-
-    try {
-      await getStripe().refunds.create(
-        { payment_intent: paymentIntent, metadata: { orderId: String(order._id), reason: 'item_sold_to_other_buyer' } },
-        { idempotencyKey: `auto-refund-${String(order._id)}` },
+    if (
+      refund.status !== 'succeeded' &&
+      refund.status !== 'pending'
+    ) {
+      throw new ServiceError(
+        'The listing is unavailable and the payment refund failed.',
+        502,
       );
-    } catch (error) {
-      if ((error as { code?: string }).code !== 'charge_already_refunded') {
-        // Not recorded as refunded: release the lock and let Stripe retry the webhook.
-        await releaseLock(order._id);
-        console.error('[webhook] refund failed, will retry:', paymentIntent, error);
-        throw error;
-      }
     }
 
     await orders().updateOne(
-      { _id: order._id },
+      {
+        _id: orderId,
+        status: 'pending',
+      },
       {
         $set: {
           status: 'refunded',
-          refundStatus: 'succeeded',
-          refundReason: 'Item was sold to another buyer.',
-          refundedAt: new Date(),
-          updatedAt: new Date(),
+          paymentStatus: 'refunded',
+          paymentIntent: paymentIntentId,
+          refundId: refund.id,
+          refundAmount: refund.amount / 100,
+          refundedAt: now,
+          updatedAt: now,
         },
-        $unset: { settleLock: '' },
       },
     );
+
+    await syncRefundedPayment(orderId);
     return;
   }
 
-  await orders().updateOne(
-    { _id: order._id },
+  // Payment is successful, but order remains pending.
+  const orderUpdate = await orders().updateOne(
     {
-      $set: { status: 'paid', paymentIntent, paidAt: new Date(), updatedAt: new Date() },
-      $unset: { settleLock: '' },
+      _id: orderId,
+      status: 'pending',
+      paymentStatus: 'unpaid',
     },
-  );
-}
-async function markCancelled(session: Stripe.Checkout.Session) {
-  await orders().updateOne(
-    { stripeSessionId: session.id, status: 'pending' },
-    { $set: { status: 'cancelled', updatedAt: new Date() } },
-  );
-}
-
-export async function syncCheckoutSession(sessionId: string) {
-  if (!sessionId.startsWith('cs_')) return;
-  try {
-    const session = await getStripe().checkout.sessions.retrieve(sessionId);
-    if (session.payment_status === 'paid') {
-      await markPaid(session);
-    } else if (session.status === 'expired') {
-      await markCancelled(session);
-    }
-  } catch (error) {
-    console.error('[payment] could not sync checkout session', sessionId, error);
-  }
-}
-
-export async function handleStripeEvent(event: Stripe.Event) {
-  switch (event.type) {
-    case 'checkout.session.completed':
-    case 'checkout.session.async_payment_succeeded':
-      return markPaid(event.data.object as Stripe.Checkout.Session);
-    case 'checkout.session.expired':
-    case 'checkout.session.async_payment_failed':
-      return markCancelled(event.data.object as Stripe.Checkout.Session);
-          case 'charge.refunded':
-      return markRefundedFromCharge(event.data.object as Stripe.Charge);
-    default:
-      return;
-  }
-}
-
-async function markRefundedFromCharge(charge: Stripe.Charge) {
-  if (!charge.refunded) return; // ignore partial refunds
-  const paymentIntent =
-    typeof charge.payment_intent === 'string' ? charge.payment_intent : charge.payment_intent?.id;
-  if (!paymentIntent) return;
-
-  const refund = (charge as unknown as { refunds?: { data?: Array<{ id: string }> } }).refunds?.data?.[0];
-  await orders().updateOne(
-    { paymentIntent, status: { $in: ['paid', 'delivered'] }, refundStatus: { $ne: 'processing' } },
     {
       $set: {
-        status: 'refunded',
-        refundId: refund?.id ?? null,
-        refundAmount: charge.amount_refunded / 100,
-        refundStatus: 'succeeded',
-        refundedAt: new Date(),
+        status: 'pending',
+        paymentStatus: 'paid',
+        paymentIntent: paymentIntentId,
+        paidAt: now,
+        updatedAt: now,
+      },
+    },
+  );
+
+  if (orderUpdate.modifiedCount !== 1) {
+    // Release the listing if order finalization failed.
+    await listings().updateOne(
+      {
+        _id: order.listingId,
+        soldOrderId: orderId,
+      },
+      {
+        $set: {
+          status: 'approved',
+          updatedAt: new Date(),
+        },
+        $unset: {
+          soldAt: '',
+          soldTo: '',
+          soldOrderId: '',
+        },
+      },
+    );
+
+    throw new ServiceError(
+      'Could not finalize the order. Please retry payment verification.',
+      500,
+    );
+  }
+
+  await syncPayment(orderId);
+}
+
+/**
+ * Mark an expired or failed Checkout Session as cancelled.
+ */
+export async function markCancelled(
+  session: Stripe.Checkout.Session,
+): Promise<void> {
+  // Never cancel an order whose payment succeeded.
+  if (session.payment_status === 'paid') {
+    await markPaid(session);
+    return;
+  }
+
+  const result = await orders().updateOne(
+    {
+      stripeSessionId: session.id,
+      status: 'pending',
+      paymentStatus: 'unpaid',
+    },
+    {
+      $set: {
+        status: 'cancelled',
+        paymentStatus: 'failed',
+        cancelledAt: new Date(),
         updatedAt: new Date(),
       },
     },
   );
+
+  if (result.matchedCount > 0) {
+    await recordFailedPayment(session);
+  }
+}
+
+/**
+ * Refresh Checkout Session from Stripe.
+ */
+export async function syncCheckoutSession(
+  sessionId: string,
+): Promise<Stripe.Checkout.Session> {
+  if (!sessionId?.trim()) {
+    throw new ServiceError(
+      'Checkout session ID is required.',
+      400,
+    );
+  }
+
+  const order = await orders().findOne({
+    stripeSessionId: sessionId,
+  });
+
+  if (!order) {
+    throw new ServiceError('Order not found.', 404);
+  }
+
+  const stripe = getStripe();
+
+  const session = await stripe.checkout.sessions.retrieve(
+    sessionId,
+  );
+
+  if (session.payment_status === 'paid') {
+    await markPaid(session);
+  } else if (session.status === 'expired') {
+    await markCancelled(session);
+  }
+
+  return session;
+}
+
+/**
+ * Handle a full Stripe refund event.
+ */
+export async function markRefundedFromCharge(
+  charge: Stripe.Charge,
+): Promise<void> {
+  if (!charge.refunded) return;
+
+  const paymentIntentId =
+    typeof charge.payment_intent === 'string'
+      ? charge.payment_intent
+      : charge.payment_intent?.id;
+
+  if (!paymentIntentId) return;
+
+  const order = await orders().findOne({
+    paymentIntent: paymentIntentId,
+  });
+
+  if (!order) return;
+
+  const orderId = order._id as ObjectId;
+  const now = new Date();
+
+  const refundId =
+    charge.refunds?.data?.[0]?.id ?? null;
+
+  await orders().updateOne(
+    {
+      _id: orderId,
+      paymentStatus: 'paid',
+      status: {
+        $in: [
+          'pending',
+          'confirmed',
+          'shipped',
+          'delivered',
+        ],
+      },
+    },
+    {
+      $set: {
+        status: 'refunded',
+        paymentStatus: 'refunded',
+        refundId,
+        refundAmount: charge.amount_refunded / 100,
+        refundedAt: now,
+        updatedAt: now,
+      },
+    },
+  );
+
+  await syncRefundedPayment(orderId);
+}
+
+/**
+ * Claim a Stripe webhook event exactly once.
+ */
+async function claimWebhookEvent(
+  event: Stripe.Event,
+): Promise<boolean> {
+  const now = new Date();
+
+  try {
+    await webhookEvents().insertOne({
+      id: event.id,
+      type: event.type,
+      status: 'processing',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    return true;
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) {
+      throw error;
+    }
+  }
+
+  const staleBefore = new Date(
+    now.getTime() - WEBHOOK_LOCK_TIMEOUT,
+  );
+
+  const reclaim = await webhookEvents().updateOne(
+    {
+      id: event.id,
+      status: 'processing',
+      updatedAt: { $lt: staleBefore },
+    },
+    {
+      $set: {
+        type: event.type,
+        status: 'processing',
+        updatedAt: now,
+      },
+    },
+  );
+
+  return reclaim.modifiedCount === 1;
+}
+
+/**
+ * Handle verified Stripe webhook events.
+ */
+export async function handleStripeEvent(
+  event: Stripe.Event,
+): Promise<void> {
+  const claimed = await claimWebhookEvent(event);
+
+  if (!claimed) {
+    return;
+  }
+
+  try {
+    switch (event.type) {
+      case 'checkout.session.completed':
+      case 'checkout.session.async_payment_succeeded': {
+        const session =
+          event.data.object as Stripe.Checkout.Session;
+
+        if (session.payment_status === 'paid') {
+          await markPaid(session);
+        }
+
+        break;
+      }
+
+      case 'checkout.session.expired':
+      case 'checkout.session.async_payment_failed': {
+        const session =
+          event.data.object as Stripe.Checkout.Session;
+
+        await markCancelled(session);
+        break;
+      }
+
+      case 'charge.refunded': {
+        const charge = event.data.object as Stripe.Charge;
+
+        await markRefundedFromCharge(charge);
+        break;
+      }
+
+      default: {
+        // Unknown events are retained for audit purposes.
+        break;
+      }
+    }
+
+    await webhookEvents().updateOne(
+      {
+        id: event.id,
+        status: 'processing',
+      },
+      {
+        $set: {
+          status: 'processed',
+          processedAt: new Date(),
+          updatedAt: new Date(),
+        },
+      },
+    );
+  } catch (error) {
+    // Allow Stripe to retry a failed webhook.
+    await webhookEvents().deleteOne({
+      id: event.id,
+      status: 'processing',
+    });
+
+    throw error;
+  }
 }

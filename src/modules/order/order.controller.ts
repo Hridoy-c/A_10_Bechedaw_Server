@@ -1,34 +1,79 @@
+
 import { handle } from '../../lib/admin-helpers.ts';
 import { getAuthenticatedUser } from '../../middleware/require-auth.ts';
+
 import {
+  confirmDeliveryByBuyer,
+  confirmOrderBySeller,
   getOrderBySession,
   listAdminOrders,
   listMyOrders,
   listMySales,
-  markOrderDeliveredByAdmin,
-  markOrderDeliveredBySeller,
+  shipOrderBySeller,
 } from './order.service.ts';
 
-export const listMyOrdersHandler = handle('Could not load your orders.', (req, res) =>
-  listMyOrders(getAuthenticatedUser(res).id, req.query),
+// Buyer: GET own orders
+export const listMyOrdersHandler = handle(
+  'Could not load your orders.',
+  (req, res) =>
+    listMyOrders(
+      getAuthenticatedUser(res).id,
+      req.query,
+    ),
 );
 
-export const listMySalesHandler = handle('Could not load your sales.', (req, res) =>
-  listMySales(getAuthenticatedUser(res).id, req.query),
+// Seller: GET own sales
+export const listMySalesHandler = handle(
+  'Could not load your sales.',
+  (req, res) =>
+    listMySales(
+      getAuthenticatedUser(res).id,
+      req.query,
+    ),
 );
 
-export const markSaleDeliveredHandler = handle('Could not update order status.', (req, res) =>
-  markOrderDeliveredBySeller(getAuthenticatedUser(res).id, String(req.params.id ?? '')),
+// Seller: Confirm paid order
+export const confirmSaleHandler = handle(
+  'Could not confirm this order.',
+  (req, res) =>
+    confirmOrderBySeller(
+      getAuthenticatedUser(res).id,
+      String(req.params.id ?? ''),
+    ),
 );
 
-export const listAdminOrdersHandler = handle('Could not load orders.', (req) =>
-  listAdminOrders(req.query),
+// Seller: Mark confirmed order as shipped
+export const shipSaleHandler = handle(
+  'Could not ship this order.',
+  (req, res) =>
+    shipOrderBySeller(
+      getAuthenticatedUser(res).id,
+      String(req.params.id ?? ''),
+    ),
 );
 
-export const markAdminOrderDeliveredHandler = handle('Could not update order status.', (req) =>
-  markOrderDeliveredByAdmin(String(req.params.id ?? '')),
+// Buyer: Confirm delivery
+export const confirmDeliveryHandler = handle(
+  'Could not confirm delivery.',
+  (req, res) =>
+    confirmDeliveryByBuyer(
+      getAuthenticatedUser(res).id,
+      String(req.params.id ?? ''),
+    ),
 );
 
-export const orderBySessionHandler = handle('Could not load this order.', (req, res) =>
-  getOrderBySession(getAuthenticatedUser(res).id, String(req.params.sessionId)),
+// Admin: GET all orders
+export const listAdminOrdersHandler = handle(
+  'Could not load orders.',
+  (req) => listAdminOrders(req.query),
+);
+
+// Buyer: Get order after Stripe checkout
+export const orderBySessionHandler = handle(
+  'Could not load this order.',
+  (req, res) =>
+    getOrderBySession(
+      getAuthenticatedUser(res).id,
+      String(req.params.sessionId ?? ''),
+    ),
 );

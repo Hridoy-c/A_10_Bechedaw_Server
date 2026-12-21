@@ -1,14 +1,65 @@
+
 import { handle } from '../../lib/admin-helpers.ts';
 import { getAuthenticatedUser } from '../../middleware/require-auth.ts';
-import { getAnalytics, getTransaction, listTransactions, refundTransaction } from './transaction.service.ts';
 
-const id = (req: { params: { id?: string | string[] } }) => String(req.params.id);
-const body = (req: { body?: unknown }): Record<string, unknown> =>
-  req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? (req.body as Record<string, unknown>) : {};
+import {
+  getAnalytics,
+  getTransaction,
+  listTransactions,
+  refundTransaction,
+} from './transaction.service.ts';
 
-export const listTransactionsHandler = handle('Could not load transactions.', (req) => listTransactions(req.query));
-export const transactionAnalyticsHandler = handle('Could not load analytics.', (req) => getAnalytics(req.query));
-export const getTransactionHandler = handle('Could not load this transaction.', (req) => getTransaction(id(req)));
-export const refundTransactionHandler = handle('Could not process the refund.', (req, res) =>
-  refundTransaction(id(req), getAuthenticatedUser(res).id, body(req)),
+type RequestWithId = {
+  params: {
+    id?: string | string[];
+  };
+};
+
+type RequestWithBody = {
+  body?: unknown;
+};
+
+const getId = (req: RequestWithId): string => {
+  const value = req.params.id;
+
+  return Array.isArray(value) ? String(value[0] ?? '') : String(value ?? '');
+};
+
+const getBody = (req: RequestWithBody): Record<string, unknown> => {
+  const value = req.body;
+
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return {};
+  }
+
+  return value as Record<string, unknown>;
+};
+
+// GET /api/admin/transactions
+export const listTransactionsHandler = handle(
+  'Could not load transactions.',
+  (req) => listTransactions(req.query),
+);
+
+// GET /api/admin/transactions/analytics
+export const transactionAnalyticsHandler = handle(
+  'Could not load analytics.',
+  (req) => getAnalytics(req.query),
+);
+
+// GET /api/admin/transactions/:id
+export const getTransactionHandler = handle(
+  'Could not load this transaction.',
+  (req) => getTransaction(getId(req)),
+);
+
+// POST /api/admin/transactions/:id/refund
+export const refundTransactionHandler = handle(
+  'Could not process the refund.',
+  (req, res) =>
+    refundTransaction(
+      getId(req),
+      getAuthenticatedUser(res).id,
+      getBody(req),
+    ),
 );
