@@ -2,6 +2,7 @@ import { ObjectId, type Document } from 'mongodb';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { db } from '../../config/db.ts';
 import { ownerFilter, ServiceError } from '../../lib/admin-helpers.ts';
+import { hiddenSellerIds } from '../../lib/seller-visibility.ts';
 
 const listings = () => db.collection('listing');
 const orders = () => db.collection('order');
@@ -107,6 +108,8 @@ async function searchListings(args: Record<string, unknown>) {
     .slice(0, 6);
 
   const base: Document[] = [{ status: 'approved' }];
+  const hidden = await hiddenSellerIds();
+  if (hidden.length) base.push({ sellerId: { $nin: hidden } });
 
   const category = str(args.category);
   if (category) base.push({ categoryName: new RegExp(escapeRx(category), 'i') });
@@ -145,7 +148,12 @@ async function getListing(args: Record<string, unknown>) {
   const id = str(args.id);
   if (!ObjectId.isValid(id)) return { error: 'invalid_listing_id' };
 
-  const doc = await listings().findOne({ _id: new ObjectId(id), status: 'approved' });
+    const hidden = await hiddenSellerIds();
+  const doc = await listings().findOne({
+    _id: new ObjectId(id),
+    status: 'approved',
+    ...(hidden.length ? { sellerId: { $nin: hidden } } : {}),
+  });
   if (!doc) return { error: 'listing_not_found_or_unavailable' };
 
   const sellers = await sellerNames([doc]);

@@ -45,6 +45,25 @@ function safeName(value: unknown, fallback: string) {
   return cleaned || fallback;
 }
 
+/** Checks the real file bytes, not just the data-URL header. */
+function matchesSignature(head: Buffer, format: string): boolean {
+  const ascii = (from: number, to: number) =>
+    head.subarray(from, to).toString('ascii');
+
+  switch (format) {
+    case 'pdf':
+      return ascii(0, 4) === '%PDF';
+    case 'png':
+      return head[0] === 0x89 && ascii(1, 4) === 'PNG';
+    case 'jpg':
+      return head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+    case 'webp':
+      return ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP';
+    default:
+      return false;
+  }
+}
+
 /**
  * Uploads a base64 data URL as a PRIVATE (type: authenticated) asset.
  * The file can never be opened with a plain URL - only through signedDocumentUrl().
@@ -67,10 +86,19 @@ export async function uploadVerificationDocument(
     throw new ServiceError('Document must be a PDF, PNG, JPG or WEBP file.', 400);
   }
 
-  const bytes = Buffer.from(match[2], 'base64').length;
+  const buffer = Buffer.from(match[2].replace(/\s/g, ''), 'base64');
+  const bytes = buffer.length;
   if (bytes === 0) throw new ServiceError('Verification document is empty.', 400);
   if (bytes > MAX_BYTES) {
     throw new ServiceError('Document must be 5MB or smaller.', 400);
+  }
+
+  // The file content must really be the type the header claims.
+  if (!matchesSignature(buffer.subarray(0, 24), format)) {
+    throw new ServiceError(
+      `The file is not a valid ${format.toUpperCase()} document.`,
+      400,
+    );
   }
 
   configure();

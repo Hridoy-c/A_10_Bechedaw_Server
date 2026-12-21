@@ -1,20 +1,40 @@
 import 'dotenv/config';
-import express, { type Express, type Request, type Response } from 'express';
+import express, {
+  type Express,
+  type NextFunction,
+  type Request,
+  type Response,
+} from 'express';
 import cors from 'cors';
 import router from './routes/index.ts';
 import { stripeWebhookHandler } from './modules/payment/payment.controller.ts';
 import { aiRouter } from './modules/ai/ai.routes.ts';
+import { optionalAuth } from './middleware/require-auth.ts';
 
 const app: Express = express();
 
-// Comma-separated list in .env, e.g.
-// CLIENT_URL=http://localhost:3000,http://127.0.0.1:3000,https://bechedaw.com
+app.disable('x-powered-by');
+
+// TRUST_PROXY=1 when behind one proxy (Vercel, nginx...). Needed for correct req.ip.
+const proxy = process.env.TRUST_PROXY?.trim();
+if (proxy) app.set('trust proxy', /^\d+$/.test(proxy) ? Number(proxy) : proxy);
+
+// Security headers (no extra dependency).
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
 const allowedOrigins = (process.env.CLIENT_URL ?? 'http://localhost:3000')
   .split(',')
   .map((o) => o.trim().replace(/\/$/, ''))
   .filter(Boolean);
 
-// Stripe needs the untouched raw body to verify the signature, so this goes FIRST.
+// Stripe needs the untouched raw body, so this goes FIRST.
 app.post('/api/payments/webhook', express.raw({ type: 'application/json' }), stripeWebhookHandler);
 
 app.use(
@@ -25,14 +45,46 @@ app.use(
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   }),
 );
-app.use(express.json({ limit: '20mb' }));
+
+// Only routes that accept base64 images get the big body limit.
+const smallJson = express.json({ limit: '100kb' });
+const bigJson = express.json({ limit: '20mb' });
+const IMAGE_ROUTES = [
+  /^\/api\/users\/me\/?$/,
+  /^\/api\/listings(\/[^/]+)?\/?$/,
+  /^\/api\/seller\/apply\/?$/,
+  /^\/api\/(admin\/)?categories(\/[^/]+)?\/?$/,
+];
+app.use((req, res, next) =>
+  IMAGE_ROUTES.some((r) => r.test(req.path)) ? bigJson(req, res, next) : smallJson(req, res, next),
+);
 
 // AI routes first so the general /api router can't swallow them.
 app.use('/api/ai', aiRouter);
 app.use('/api', router);
 
-app.get('/', (req: Request, res: Response) => {
+app.get('/', (_req: Request, res: Response) => {
   res.send('Bechedaw API is running');
+});
+
+// Unknown /api paths -> JSON, not Express HTML.
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'Not found.' });
+});
+
+// Bad JSON, oversized bodies and any uncaught error -> JSON.
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  const e = err as { type?: string; status?: number } | undefined;
+
+  if (e?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request body is too large.' });
+  }
+  if (e?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    return res.status(400).json({ error: 'Invalid JSON body.' });
+  }
+
+  console.error('Unhandled error:', err);
+  res.status(500).json({ error: 'Something went wrong.' });
 });
 
 export default app;

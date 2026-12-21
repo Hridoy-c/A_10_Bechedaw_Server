@@ -1,6 +1,6 @@
-import type { Request } from 'express';
-import { ObjectId, type Document } from 'mongodb';
-import { db } from '../../config/db.ts';
+import type { Request } from "express";
+import { ObjectId, type Document } from "mongodb";
+import { db } from "../../config/db.ts";
 import {
   getPage,
   oneOf,
@@ -8,47 +8,50 @@ import {
   searchFilter,
   ServiceError,
   str,
-} from '../../lib/admin-helpers.ts';
+} from "../../lib/admin-helpers.ts";
 import {
   getListingReviewSummary,
   hydrateReviewAuthors,
   reviews,
-} from '../review/review.service.ts';
+} from "../review/review.service.ts";
+import { hiddenSellerIds } from "../../lib/seller-visibility.ts";
 
-const listings = () => db.collection('listing');
-const users = () => db.collection('user');
-const categories = () => db.collection('category');
+const listings = () => db.collection("listing");
+const users = () => db.collection("user");
+const categories = () => db.collection("category");
 
 const RELATED_LIMIT = 4;
 
-const CONDITIONS = ['new', 'like-new', 'used', 'refurbished'] as const;
-const SORTS = ['newest', 'oldest', 'price-asc', 'price-desc', 'views'] as const;
+const CONDITIONS = ["new", "like-new", "used", "refurbished"] as const;
+const SORTS = ["newest", "oldest", "price-asc", "price-desc", "views"] as const;
 
 const SORT_FIELDS: Record<(typeof SORTS)[number], Document> = {
   newest: { createdAt: -1 },
   oldest: { createdAt: 1 },
-  'price-asc': { price: 1 },
-  'price-desc': { price: -1 },
+  "price-asc": { price: 1 },
+  "price-desc": { price: -1 },
   views: { views: -1 },
 };
 
 function imagesOf(doc: Document): string[] {
   const images = Array.isArray(doc.images)
-    ? doc.images.filter((value): value is string => typeof value === 'string')
+    ? doc.images.filter((value): value is string => typeof value === "string")
     : [];
-  return images.length === 0 && typeof doc.image === 'string' ? [doc.image] : images;
+  return images.length === 0 && typeof doc.image === "string"
+    ? [doc.image]
+    : images;
 }
 
 function toCard(doc: Document) {
   return {
     id: String(doc._id),
-    title: String(doc.title ?? 'Untitled listing'),
-    description: String(doc.description ?? ''),
+    title: String(doc.title ?? "Untitled listing"),
+    description: String(doc.description ?? ""),
     price: Number(doc.price ?? 0),
-    categoryId: String(doc.categoryId ?? ''),
-    category: String(doc.categoryName ?? ''),
-    condition: String(doc.condition ?? 'used'),
-    location: String(doc.location ?? ''),
+    categoryId: String(doc.categoryId ?? ""),
+    category: String(doc.categoryName ?? ""),
+    condition: String(doc.condition ?? "used"),
+    location: String(doc.location ?? ""),
     views: Number(doc.views ?? 0),
     createdAt: doc.createdAt ?? null,
     image: imagesOf(doc)[0] ?? null,
@@ -89,17 +92,24 @@ async function categoryFilter(value: string): Promise<Document | null> {
  * &minPrice=&maxPrice=&location=&sort=newest|oldest|price-asc|price-desc|views&page=&limit=
  * Approved listings only.
  */
-export async function listPublicListings(query: Request['query']) {
+export async function listPublicListings(query: Request["query"]) {
   const { page, limit, skip } = getPage(query);
-  const sort = oneOf(query.sort, SORTS, 'sort') ?? 'newest';
-  const condition = oneOf(query.condition, CONDITIONS, 'condition');
+  const sort = oneOf(query.sort, SORTS, "sort") ?? "newest";
+  const condition = oneOf(query.condition, CONDITIONS, "condition");
 
-  const and: Document[] = [{ status: 'approved' }];
+  const and: Document[] = [{ status: "approved" }];
+  const hidden = await hiddenSellerIds();
+  if (hidden.length) and.push({ sellerId: { $nin: hidden } });
 
-  const search = searchFilter(str(query.search), ['title', 'description', 'categoryName', 'location']);
+  const search = searchFilter(str(query.search), [
+    "title",
+    "description",
+    "categoryName",
+    "location",
+  ]);
   if (Object.keys(search).length) and.push(search);
 
-  const location = searchFilter(str(query.location), ['location']);
+  const location = searchFilter(str(query.location), ["location"]);
   if (Object.keys(location).length) and.push(location);
 
   if (condition) and.push({ condition });
@@ -111,10 +121,13 @@ export async function listPublicListings(query: Request['query']) {
     and.push(match);
   }
 
-  const min = priceParam(query.minPrice, 'minimum price');
-  const max = priceParam(query.maxPrice, 'maximum price');
+  const min = priceParam(query.minPrice, "minimum price");
+  const max = priceParam(query.maxPrice, "maximum price");
   if (min !== undefined && max !== undefined && min > max) {
-    throw new ServiceError('Minimum price cannot be greater than maximum price.', 400);
+    throw new ServiceError(
+      "Minimum price cannot be greater than maximum price.",
+      400,
+    );
   }
   if (min !== undefined || max !== undefined) {
     and.push({
@@ -142,15 +155,15 @@ export async function listPublicListings(query: Request['query']) {
 
 /* GET /api/public/listings/:id (approved or sold) */
 export async function getPublicListing(id: string) {
-  if (!ObjectId.isValid(id)) throw new ServiceError('Listing not found.', 404);
+  if (!ObjectId.isValid(id)) throw new ServiceError("Listing not found.", 404);
 
   const doc = await listings().findOne({
     _id: new ObjectId(id),
-    status: { $in: ['approved', 'sold'] },
+    status: { $in: ["approved", "sold"] },
   });
-  if (!doc) throw new ServiceError('Listing not found.', 404);
+  if (!doc) throw new ServiceError("Listing not found.", 404);
 
-  const sellerId = String(doc.sellerId ?? '');
+  const sellerId = String(doc.sellerId ?? "");
   const seller = ObjectId.isValid(sellerId)
     ? await users().findOne(
         { _id: new ObjectId(sellerId) },
@@ -171,15 +184,20 @@ export async function getPublicListing(id: string) {
     ? await listings()
         .find({
           categoryId: { $in: [String(doc.categoryId), doc.categoryId] },
-          status: 'approved',
+          status: "approved",
           _id: { $ne: doc._id },
+          ...((await hiddenSellerIds()).length
+            ? { sellerId: { $nin: await hiddenSellerIds() } }
+            : {}),
         })
         .sort({ createdAt: -1 })
         .limit(RELATED_LIMIT)
         .toArray()
     : [];
 
-  const sellerIdObj = ObjectId.isValid(sellerId) ? new ObjectId(sellerId) : null;
+  const sellerIdObj = ObjectId.isValid(sellerId)
+    ? new ObjectId(sellerId)
+    : null;
 
   const [reviewDocs, reviewSummary, sellerStats] = await Promise.all([
     reviews()
@@ -194,9 +212,9 @@ export async function getPublicListing(id: string) {
             { $match: { sellerId: sellerIdObj } },
             {
               $group: {
-                _id: '$sellerId',
+                _id: "$sellerId",
                 reviewCount: { $sum: 1 },
-                rating: { $avg: '$rating' },
+                rating: { $avg: "$rating" },
               },
             },
           ])
@@ -205,14 +223,16 @@ export async function getPublicListing(id: string) {
   ]);
 
   const hydratedReviews = await hydrateReviewAuthors(reviewDocs);
-  const sellerReviewMeta = sellerStats[0] as { rating?: number; reviewCount?: number } | undefined;
+  const sellerReviewMeta = sellerStats[0] as
+    | { rating?: number; reviewCount?: number }
+    | undefined;
 
   const status =
-    doc.status === 'sold'
-      ? 'sold'
+    doc.status === "sold"
+      ? "sold"
       : seller?.banned || seller?.sellerSuspended
-        ? 'unavailable'
-        : 'available';
+        ? "unavailable"
+        : "available";
 
   return {
     listing: {
@@ -221,14 +241,14 @@ export async function getPublicListing(id: string) {
       status,
       seller: {
         id: sellerId,
-        name: String(seller?.name ?? 'Seller'),
-        image: typeof seller?.image === 'string' ? seller.image : null,
+        name: String(seller?.name ?? "Seller"),
+        image: typeof seller?.image === "string" ? seller.image : null,
         rating:
           sellerReviewMeta?.reviewCount && sellerReviewMeta.reviewCount > 0
             ? Math.round(Number(sellerReviewMeta.rating ?? 0) * 10) / 10
             : null,
         reviewCount: Number(sellerReviewMeta?.reviewCount ?? 0),
-        verified: seller?.sellerStatus === 'approved',
+        verified: seller?.sellerStatus === "approved",
         memberSince: seller?.createdAt ?? doc.createdAt ?? null,
       },
       reviews: hydratedReviews,

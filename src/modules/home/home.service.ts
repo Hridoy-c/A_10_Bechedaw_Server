@@ -1,13 +1,12 @@
 import { ObjectId, type Document } from 'mongodb';
 import { db } from '../../config/db.ts';
+import { hiddenSellerIds } from '../../lib/seller-visibility.ts';
 
 const listings = () => db.collection('listing');
 const categories = () => db.collection('category');
 const users = () => db.collection('user');
 const orders = () => db.collection('order');
 const reviews = () => db.collection('review');
-
-const APPROVED = { status: 'approved' };
 
 const text = (v: unknown, fallback = '') => (typeof v === 'string' && v.trim() ? v.trim() : fallback);
 
@@ -32,10 +31,10 @@ function toCard(doc: Document) {
   };
 }
 
-async function topSellers(limit: number) {
-  const grouped = await listings()
+async function topSellers(limit: number, approved: Document) {
+ const grouped = await listings()
     .aggregate<{ _id: string; activeListings: number; categories: string[] }>([
-      { $match: APPROVED },
+      { $match: approved },
       {
         $group: {
           _id: { $toString: '$sellerId' },
@@ -102,6 +101,11 @@ async function topSellers(limit: number) {
 
 /* GET /api/public/home: everything the home page needs, in one request. */
 export async function getHomeData() {
+    const hidden = await hiddenSellerIds();
+  const APPROVED: Document = {
+    status: 'approved',
+    ...(hidden.length ? { sellerId: { $nin: hidden } } : {}),
+  };
   const [
     listingCount,
     sellerCount,
@@ -135,7 +139,7 @@ export async function getHomeData() {
     listings().countDocuments({ ...APPROVED, price: { $lte: 5000 } }),
     listings().countDocuments({ ...APPROVED, price: { $lte: 20000 } }),
     listings().countDocuments({ ...APPROVED, price: { $lte: 50000 } }),
-    topSellers(3),
+    topSellers(3, APPROVED),
   ]);
 
   const countBy = new Map(categoryCounts.map((c) => [c._id, c.count]));

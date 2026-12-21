@@ -101,3 +101,17 @@ export function getAuthenticatedUser(res: Response): AuthenticatedUser {
   if (!user) throw new ServiceError('Authentication required.', 401);
   return user;
 }
+
+
+/**
+ * Optional login. No token or an invalid token means anonymous (continue).
+ * A valid token puts the DB-backed identity on res.locals.authUser.
+ * Uses the same verifier as every other route, so env vars, role and ban checks match.
+ */
+export async function optionalAuth(req: Request, res: Response, next: NextFunction) {
+  if (!req.headers.authorization) return next();
+
+  const result = await authenticate(req);
+  if (result.ok) res.locals.authUser = result.user;
+  next();
+}

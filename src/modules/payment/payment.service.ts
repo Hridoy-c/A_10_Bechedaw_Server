@@ -145,6 +145,12 @@ export async function createCheckoutSession(user: AuthenticatedUser, body: Recor
 
 /* ------------------------------- webhook ------------------------------- */
 
+const LOCK_MS = 2 * 60_000;
+
+async function releaseLock(orderId: ObjectId) {
+  await orders().updateOne({ _id: orderId }, { $unset: { settleLock: '' } });
+}
+
 async function markPaid(session: Stripe.Checkout.Session) {
   if (session.payment_status !== 'paid') return;
 
@@ -153,39 +159,107 @@ async function markPaid(session: Stripe.Checkout.Session) {
     console.error('[webhook] no order for session', session.id);
     return;
   }
-  if (order.status === 'paid' || order.status === 'refunded') return; // idempotent
 
-  const paymentIntent =
-    typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id ?? null;
+  // Only pending orders are processed. paid / delivered / refunded / cancelled = nothing to do.
+  if (order.status !== 'pending') return;
 
-  // Atomic: only ONE buyer can flip approved -> sold.
-  const claimed = await listings().findOneAndUpdate(
-    { _id: order.listingId, status: 'approved' },
-    { $set: { status: 'sold', soldAt: new Date(), updatedAt: new Date() } },
-  );
-
-  if (!claimed) {
-    // Someone else bought it first: give the money back.
-    if (paymentIntent) {
-      try {
-        await getStripe().refunds.create({ payment_intent: paymentIntent });
-      } catch (error) {
-        console.error('[webhook] refund failed, refund manually:', paymentIntent, error);
-      }
-    }
+  // What Stripe charged must match what we stored.
+  const expected = Math.round(Number(order.total ?? 0) * 100);
+  const sameCurrency =
+    String(session.currency ?? '').toLowerCase() === String(order.currency ?? '').toLowerCase();
+  if (session.amount_total !== expected || !sameCurrency) {
+    console.error('[webhook] amount/currency mismatch', {
+      orderId: String(order._id),
+      expected,
+      got: session.amount_total,
+      currency: session.currency,
+    });
     await orders().updateOne(
       { _id: order._id },
-      { $set: { status: 'refunded', paymentIntent, updatedAt: new Date() } },
+      { $set: { paymentMismatch: true, updatedAt: new Date() } },
+    );
+    return; // needs a manual look; do not mark paid, do not retry forever
+  }
+
+  const paymentIntent =
+    typeof session.payment_intent === 'string'
+      ? session.payment_intent
+      : (session.payment_intent?.id ?? null);
+
+  // Atomic claim: the webhook, a retry and syncCheckoutSession can run together,
+  // but only ONE of them gets past this point (a stale lock from a crash can be re-claimed).
+  const now = new Date();
+  const claimed = await orders().findOneAndUpdate(
+    {
+      _id: order._id,
+      status: 'pending',
+      $or: [
+        { settleLock: { $exists: false } },
+        { settleLock: null },
+        { settleLock: { $lt: new Date(now.getTime() - LOCK_MS) } },
+      ],
+    },
+    { $set: { settleLock: now, paymentIntent, updatedAt: now } },
+  );
+  if (!claimed) return; // someone else is already settling this order
+
+  // Atomic: only ONE buyer can flip approved -> sold.
+  const listingClaim = await listings().findOneAndUpdate(
+    { _id: order.listingId, status: 'approved' },
+    { $set: { status: 'sold', soldAt: now, soldOrderId: order._id, updatedAt: now } },
+  );
+
+  // A crash after the listing flipped but before the order was saved: this same order owns the sale.
+  const ownsSale =
+    Boolean(listingClaim) ||
+    Boolean(await listings().findOne({ _id: order.listingId, soldOrderId: order._id }, { projection: { _id: 1 } }));
+
+  if (!ownsSale) {
+    // Someone else bought it first: give the money back.
+    if (!paymentIntent) {
+      console.error('[webhook] no payment intent to refund for order', String(order._id));
+      await releaseLock(order._id);
+      return;
+    }
+
+    try {
+      await getStripe().refunds.create(
+        { payment_intent: paymentIntent, metadata: { orderId: String(order._id), reason: 'item_sold_to_other_buyer' } },
+        { idempotencyKey: `auto-refund-${String(order._id)}` },
+      );
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'charge_already_refunded') {
+        // Not recorded as refunded: release the lock and let Stripe retry the webhook.
+        await releaseLock(order._id);
+        console.error('[webhook] refund failed, will retry:', paymentIntent, error);
+        throw error;
+      }
+    }
+
+    await orders().updateOne(
+      { _id: order._id },
+      {
+        $set: {
+          status: 'refunded',
+          refundStatus: 'succeeded',
+          refundReason: 'Item was sold to another buyer.',
+          refundedAt: new Date(),
+          updatedAt: new Date(),
+        },
+        $unset: { settleLock: '' },
+      },
     );
     return;
   }
 
   await orders().updateOne(
     { _id: order._id },
-    { $set: { status: 'paid', paymentIntent, paidAt: new Date(), updatedAt: new Date() } },
+    {
+      $set: { status: 'paid', paymentIntent, paidAt: new Date(), updatedAt: new Date() },
+      $unset: { settleLock: '' },
+    },
   );
 }
-
 async function markCancelled(session: Stripe.Checkout.Session) {
   await orders().updateOne(
     { stripeSessionId: session.id, status: 'pending' },
