@@ -11,6 +11,11 @@ import {
   toObjectId,
 } from '../../lib/admin-helpers.ts';
 import { normalizeImage } from '../../lib/image-upload.ts';
+import { hiddenSellerIds } from '../../lib/seller-visibility.ts';
+import {
+  categoryListingCountMap,
+  categoryListingCountsPipeline,
+} from '../listing/listing.query.ts';
 
 const categories = () => db.collection('category');
 const listings = () => db.collection('listing');
@@ -38,20 +43,27 @@ function toCategory(doc: WithId<Document>, listingCount = 0) {
 
 
 export async function listActiveCategories() {
-  const docs = await categories()
-    .find(
-      { active: { $ne: false } },
-      {
-        projection: {
-          name: 1,
-          slug: 1,
-          description: 1,
-          image: 1,
+  const hidden = await hiddenSellerIds();
+
+  const [docs, countRows] = await Promise.all([
+    categories()
+      .find(
+        { active: { $ne: false } },
+        {
+          projection: {
+            name: 1,
+            slug: 1,
+            description: 1,
+            image: 1,
+          },
         },
-      },
-    )
-    .sort({ name: 1 })
-    .toArray();
+      )
+      .sort({ name: 1 })
+      .toArray(),
+    listings().aggregate(categoryListingCountsPipeline(hidden)).toArray(),
+  ]);
+
+  const countByCategory = categoryListingCountMap(countRows);
 
   return {
     data: docs.map(doc => ({
@@ -66,6 +78,7 @@ export async function listActiveCategories() {
         typeof doc.image === 'string'
           ? doc.image
           : null,
+      listingCount: countByCategory.get(String(doc._id)) ?? 0,
     })),
   };
 }

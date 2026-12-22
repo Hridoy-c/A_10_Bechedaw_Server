@@ -14,6 +14,11 @@ import {
 } from '../../lib/admin-helpers.ts';
 import { normalizeImages } from '../../lib/image-upload.ts';
 import {
+  confirmedOrderFilter,
+  ownedListingFilter,
+  sellerEditReviewPatch,
+} from './listing.query.ts';
+import {
   LISTING_CONDITIONS,
   LISTING_SORTS,
   LISTING_STATUSES,
@@ -23,15 +28,6 @@ import {
   type ListingStatus,
   type ListingView,
 } from './listing.types.ts';
-
-const CONFIRMED_ORDER_STATUSES = [
-  'paid',
-  'confirmed',
-  'completed',
-  'processing',
-  'shipped',
-  'delivered',
-] as const;
 
 const SORT_FIELDS: Record<ListingSort, Document> = {
   newest: { createdAt: -1 },
@@ -163,12 +159,7 @@ async function resolveCategory(value: unknown) {
 }
 
 async function findOwnedListing(userId: string, id: string) {
-  const doc = await listings().findOne({
-    $and: [
-      { _id: toObjectId(id) },
-      ownerFilter(userId, ['sellerId']),
-    ],
-  });
+  const doc = await listings().findOne(ownedListingFilter(userId, id));
 
   if (!doc) {
     throw new ServiceError('Listing not found.', 404);
@@ -178,22 +169,9 @@ async function findOwnedListing(userId: string, id: string) {
 }
 
 async function assertNoConfirmedOrder(listingId: string) {
-  const objectId = toObjectId(listingId);
-  const ids = { $in: [listingId, objectId] };
-
-  const order = await orders().findOne(
-    {
-      status: { $in: [...CONFIRMED_ORDER_STATUSES] },
-      $or: [
-        { listingId: ids },
-        { 'items.listingId': ids },
-        { 'item.listingId': ids },
-        { listing: ids },
-        { 'items.listing': ids },
-      ],
-    },
-    { projection: { _id: 1 } },
-  );
+  const order = await orders().findOne(confirmedOrderFilter(listingId), {
+    projection: { _id: 1 },
+  });
 
   if (order) {
     throw new ServiceError(
@@ -297,10 +275,10 @@ export async function createListing(
 /**
  * PATCH /api/listings/:id
  *
- * Seller edits an approved listing:
- * - status becomes pending
- * - featured status is removed
- * - admin must approve it again
+ * Seller edits a listing:
+ * - approved or rejected -> pending; admin must approve again
+ * - featured status is removed when resubmitted
+ * - blocked when the listing has confirmed orders
  */
 export async function updateListing(
   userId: string,
@@ -360,11 +338,8 @@ export async function updateListing(
     throw new ServiceError('No listing fields were provided.', 400);
   }
 
-  // An approved listing must be reviewed again after seller edits.
-  if (current.status === 'approved') {
-    patch.status = 'pending';
-    patch.isFeatured = false;
-  }
+  // Approved and rejected listings must be reviewed again after seller edits.
+  Object.assign(patch, sellerEditReviewPatch(String(current.status ?? 'pending')));
 
   await listings().updateOne(
     { _id: current._id },

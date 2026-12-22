@@ -15,6 +15,13 @@ import {
   reviews,
 } from "../review/review.service.ts";
 import { hiddenSellerIds } from "../../lib/seller-visibility.ts";
+import {
+  listingViewFilter,
+  listingViewIncrement,
+  PUBLIC_LISTING_SORTS,
+  publicListingMatch,
+  publicListingSortSpec,
+} from "./listing.query.ts";
 
 const listings = () => db.collection("listing");
 const users = () => db.collection("user");
@@ -23,15 +30,6 @@ const categories = () => db.collection("category");
 const RELATED_LIMIT = 4;
 
 const CONDITIONS = ["new", "like-new", "used", "refurbished"] as const;
-const SORTS = ["newest", "oldest", "price-asc", "price-desc", "views"] as const;
-
-const SORT_FIELDS: Record<(typeof SORTS)[number], Document> = {
-  newest: { createdAt: -1 },
-  oldest: { createdAt: 1 },
-  "price-asc": { price: 1 },
-  "price-desc": { price: -1 },
-  views: { views: -1 },
-};
 
 function imagesOf(doc: Document): string[] {
   const images = Array.isArray(doc.images)
@@ -94,12 +92,12 @@ async function categoryFilter(value: string): Promise<Document | null> {
  */
 export async function listPublicListings(query: Request["query"]) {
   const { page, limit, skip } = getPage(query);
-  const sort = oneOf(query.sort, SORTS, "sort") ?? "newest";
+  const sort = oneOf(query.sort, PUBLIC_LISTING_SORTS, "sort") ?? "newest";
   const condition = oneOf(query.condition, CONDITIONS, "condition");
 
-  const and: Document[] = [{ status: "approved" }];
+  const and: Document[] = [];
   const hidden = await hiddenSellerIds();
-  if (hidden.length) and.push({ sellerId: { $nin: hidden } });
+  and.push(publicListingMatch(hidden));
 
   const search = searchFilter(str(query.search), [
     "title",
@@ -143,7 +141,7 @@ export async function listPublicListings(query: Request["query"]) {
   const [docs, total] = await Promise.all([
     listings()
       .find(filter)
-      .sort({ ...SORT_FIELDS[sort], _id: -1 }) // _id দিয়ে tie-break, তাই পেজিনেশনে ডুপ্লিকেট আসে না
+      .sort(publicListingSortSpec(sort)) // _id tie-break keeps pagination stable
       .skip(skip)
       .limit(limit)
       .toArray(),
@@ -151,6 +149,39 @@ export async function listPublicListings(query: Request["query"]) {
   ]);
 
   return { data: docs.map(toCard), ...pageMeta(total, page, limit) };
+}
+
+/** Real database totals used by the browse page header. */
+export async function getPublicListingStats() {
+  const hidden = await hiddenSellerIds();
+
+  const [listingCount, categoryCount] = await Promise.all([
+    listings().countDocuments(publicListingMatch(hidden)),
+    categories().countDocuments({ active: { $ne: false } }),
+  ]);
+
+  return {
+    listings: listingCount,
+    categories: categoryCount,
+  };
+}
+
+/** POST /api/public/listings/:id/view — atomic server-side view increment. */
+export async function trackListingView(id: string) {
+  if (!ObjectId.isValid(id)) {
+    throw new ServiceError("Listing not found.", 404);
+  }
+
+  const hidden = await hiddenSellerIds();
+  const updated = await listings().findOneAndUpdate(
+    listingViewFilter(new ObjectId(id), hidden),
+    listingViewIncrement(),
+    { projection: { views: 1 }, returnDocument: "after" },
+  );
+
+  if (!updated) throw new ServiceError("Listing not found.", 404);
+
+  return { views: Number(updated.views ?? 0) };
 }
 
 /* GET /api/public/listings/:id (approved or sold) */
@@ -180,15 +211,14 @@ export async function getPublicListing(id: string) {
       )
     : null;
 
+  const hidden = await hiddenSellerIds();
+
   const relatedDocs = doc.categoryId
     ? await listings()
         .find({
           categoryId: { $in: [String(doc.categoryId), doc.categoryId] },
-          status: "approved",
+          ...publicListingMatch(hidden),
           _id: { $ne: doc._id },
-          ...((await hiddenSellerIds()).length
-            ? { sellerId: { $nin: await hiddenSellerIds() } }
-            : {}),
         })
         .sort({ createdAt: -1 })
         .limit(RELATED_LIMIT)
