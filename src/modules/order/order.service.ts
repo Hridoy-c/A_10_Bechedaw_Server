@@ -16,40 +16,22 @@ import {
 
 import { syncCheckoutSession } from '../payment/payment.service.ts';
 import { formatReview, reviews } from '../review/review.service.ts';
+import {
+  adminOrderStatsPipeline,
+  buildAdminOrderFilter,
+  getAdminDeliveryBlockReason,
+  isOrderOwnedBy,
+  mapAdminOrderStats,
+  ORDER_STATUSES,
+  visiblePaidOrdersFilter,
+} from './order.query.ts';
 
 export const orders = () => db.collection('order');
 
 const users = () => db.collection('user');
 
-const ORDER_STATUSES = [
-  'pending',
-  'confirmed',
-  'shipped',
-  'delivered',
-  'cancelled',
-  'refunded',
-] as const;
-
-const SALE_STATUSES = [
-  'pending',
-  'confirmed',
-  'shipped',
-  'delivered',
-  'cancelled',
-  'refunded',
-] as const;
-
 function isPaidOrder(doc: Document): boolean {
   return doc.paymentStatus === 'paid';
-}
-
-function visiblePaidOrdersFilter(): Document {
-  return {
-    $or: [
-      { status: { $ne: 'pending' } },
-      { status: 'pending', paymentStatus: 'paid' },
-    ],
-  };
 }
 
 export function toOrder(doc: WithId<Document>) {
@@ -198,7 +180,7 @@ export async function listMySales(
 ) {
   const { page, limit, skip } = getPage(query);
 
-  const status = oneOf(query.status, SALE_STATUSES, 'status');
+  const status = oneOf(query.status, ORDER_STATUSES, 'status');
 
   const owner = ownerFilter(userId, ['sellerId']);
 
@@ -240,11 +222,6 @@ export async function listMySales(
  *
  * PATCH /api/orders/sales/:id/confirm
  */
-/**
- * Seller confirms a paid pending order.
- *
- * PATCH /api/orders/sales/:id/confirm
- */
 export async function confirmOrderBySeller(
   sellerId: string,
   orderIdText: string,
@@ -252,23 +229,12 @@ export async function confirmOrderBySeller(
   const orderId = toObjectId(orderIdText);
   const now = new Date();
 
-  // Support both string and ObjectId seller IDs.
-  const sellerConditions: Document[] = [
-    { sellerId },
-  ];
-
-  if (ObjectId.isValid(sellerId)) {
-    sellerConditions.push({
-      sellerId: new ObjectId(sellerId),
-    });
-  }
-
   const result = await orders().updateOne(
     {
       _id: orderId,
       status: 'pending',
       paymentStatus: 'paid',
-      $or: sellerConditions,
+      ...ownerFilter(sellerId, ['sellerId']),
     },
     {
       $set: {
@@ -288,7 +254,7 @@ export async function confirmOrderBySeller(
       throw new ServiceError('Order not found.', 404);
     }
 
-    if (String(existing.sellerId) !== sellerId) {
+    if (!isOrderOwnedBy(existing, ['sellerId'], sellerId)) {
       throw new ServiceError(
         'You can only confirm your own sales.',
         403,
@@ -349,9 +315,9 @@ export async function shipOrderBySeller(
   const result = await orders().updateOne(
     {
       _id: orderId,
-      sellerId,
       status: 'confirmed',
       paymentStatus: 'paid',
+      ...ownerFilter(sellerId, ['sellerId']),
     },
     {
       $set: {
@@ -371,7 +337,7 @@ export async function shipOrderBySeller(
       throw new ServiceError('Order not found.', 404);
     }
 
-    if (String(existing.sellerId) !== sellerId) {
+    if (!isOrderOwnedBy(existing, ['sellerId'], sellerId)) {
       throw new ServiceError(
         'You can only ship your own sales.',
         403,
@@ -427,9 +393,9 @@ export async function confirmDeliveryByBuyer(
   const result = await orders().updateOne(
     {
       _id: orderId,
-      buyerId,
       status: 'shipped',
       paymentStatus: 'paid',
+      ...ownerFilter(buyerId, ['buyerId', 'userId']),
     },
     {
       $set: {
@@ -449,7 +415,7 @@ export async function confirmDeliveryByBuyer(
       throw new ServiceError('Order not found.', 404);
     }
 
-    if (String(existing.buyerId) !== buyerId) {
+    if (!isOrderOwnedBy(existing, ['buyerId', 'userId'], buyerId)) {
       throw new ServiceError(
         'You can only confirm delivery for your own orders.',
         403,
@@ -490,74 +456,115 @@ export async function confirmDeliveryByBuyer(
 }
 
 /**
- * GET /api/admin/orders
- * Admin can monitor all paid orders.
+ * Admin marks a paid order as delivered.
+ *
+ * PATCH /api/admin/orders/:id/deliver
  */
+export async function deliverOrderByAdmin(orderIdText: string) {
+  const orderId = toObjectId(orderIdText);
+
+  const existing = await orders().findOne({ _id: orderId });
+
+  if (!existing) {
+    throw new ServiceError('Order not found.', 404);
+  }
+
+  if (existing.status === 'delivered') {
+    return { order: toOrder(existing) };
+  }
+
+  const blockReason = getAdminDeliveryBlockReason(existing);
+
+  if (blockReason) {
+    throw new ServiceError(blockReason, 409);
+  }
+
+  const now = new Date();
+
+  const result = await orders().updateOne(
+    {
+      _id: orderId,
+      paymentStatus: 'paid',
+      status: { $in: ['pending', 'confirmed', 'shipped'] },
+    },
+    {
+      $set: {
+        status: 'delivered',
+        deliveredAt: now,
+        updatedAt: now,
+      },
+    },
+  );
+
+  if (result.modifiedCount !== 1) {
+    const latest = await orders().findOne({ _id: orderId });
+
+    if (!latest) {
+      throw new ServiceError('Order not found.', 404);
+    }
+
+    if (latest.status === 'delivered') {
+      return { order: toOrder(latest) };
+    }
+
+    throw new ServiceError(
+      getAdminDeliveryBlockReason(latest) ??
+        'Could not mark this order as delivered.',
+      409,
+    );
+  }
+
+  const updated = await orders().findOne({ _id: orderId });
+
+  if (!updated) {
+    throw new ServiceError('Order not found.', 404);
+  }
+
+  return { order: toOrder(updated) };
+}
+
+async function findUserIdsMatching(search: string): Promise<ObjectId[]> {
+  const filter = searchFilter(search, ['name', 'email']);
+
+  if (Object.keys(filter).length === 0) return [];
+
+  const docs = await users()
+    .find(filter, { projection: { _id: 1 } })
+    .toArray();
+
+  return docs
+    .map((doc) => doc._id)
+    .filter((id): id is ObjectId => id instanceof ObjectId);
+}
 
 /**
  * GET /api/admin/orders
  * Admin can filter orders by buyer, seller, status and search.
+ * Statistics are scoped to the same active filters as the order list.
  */
 export async function listAdminOrders(
-  query: Request["query"],
+  query: Request['query'],
 ) {
   const { page, limit, skip } = getPage(query);
 
-  const status = oneOf(query.status, ORDER_STATUSES, "status");
-
-  // View Orders: filter by buyer/user ID.
+  const status = oneOf(query.status, ORDER_STATUSES, 'status');
   const userId = str(query.userId);
-
-  // View Sales: filter by seller ID.
   const sellerId = str(query.sellerId);
+  const search = str(query.search);
 
-  const search = searchFilter(str(query.search), [
-    "title",
-    "delivery.name",
-    "delivery.phone",
-    "delivery.address",
-    "delivery.city",
-    "delivery.district",
-    "delivery.area",
-  ]);
+  const matchedUserIds = search
+    ? await findUserIdsMatching(search)
+    : [];
 
-  const conditions: Document[] = [
-    visiblePaidOrdersFilter(),
-  ];
+  const filter = buildAdminOrderFilter({
+    status,
+    userId,
+    sellerId,
+    search,
+    matchedUserIds,
+  });
 
-  if (status) {
-    conditions.push({ status });
-  }
-
-  if (userId) {
-    conditions.push({
-      $or: [
-        { buyerId: userId },
-        { userId },
-      ],
-    });
-  }
-
-  if (sellerId) {
-    conditions.push({ sellerId });
-  }
-
-  if (Object.keys(search).length > 0) {
-    conditions.push(search);
-  }
-
-  const filter: Document = { $and: conditions };
-
-  const [
-    docs,
-    total,
-    pendingCount,
-    confirmedCount,
-    shippedCount,
-    deliveredCount,
-    cancelledCount,
-    refundedCount,
-  ] = await Promise.all([
+  const [docs, total, statsResults] = await Promise.all([
     orders()
       .find(filter)
       .sort({ createdAt: -1 })
@@ -567,23 +574,12 @@ export async function listAdminOrders(
 
     orders().countDocuments(filter),
 
-    orders().countDocuments({
-      status: "pending",
-      paymentStatus: "paid",
-    }),
-
-    orders().countDocuments({ status: "confirmed" }),
-
-    orders().countDocuments({ status: "shipped" }),
-
-    orders().countDocuments({ status: "delivered" }),
-
-    orders().countDocuments({
-      status: "cancelled",
-      paymentStatus: "paid",
-    }),
-
-    orders().countDocuments({ status: "refunded" }),
+    orders()
+      .aggregate([
+        { $match: filter },
+        ...adminOrderStatsPipeline(),
+      ])
+      .toArray(),
   ]);
 
   const userNames = await loadUserNames([
@@ -596,28 +592,13 @@ export async function listAdminOrders(
       ...toOrder(doc),
 
       buyerName:
-        userNames.get(String(doc.buyerId ?? "")) ?? "Buyer",
+        userNames.get(String(doc.buyerId ?? '')) ?? 'Buyer',
 
       sellerName:
-        userNames.get(String(doc.sellerId ?? "")) ?? "Seller",
+        userNames.get(String(doc.sellerId ?? '')) ?? 'Seller',
     })),
 
-    stats: {
-      total:
-        pendingCount +
-        confirmedCount +
-        shippedCount +
-        deliveredCount +
-        cancelledCount +
-        refundedCount,
-
-      pending: pendingCount,
-      confirmed: confirmedCount,
-      shipped: shippedCount,
-      delivered: deliveredCount,
-      cancelled: cancelledCount,
-      refunded: refundedCount,
-    },
+    stats: mapAdminOrderStats(statsResults[0]),
 
     ...pageMeta(total, page, limit),
   };

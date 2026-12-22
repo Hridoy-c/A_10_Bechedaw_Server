@@ -9,6 +9,7 @@ import {
 import {
   confirmDeliveryHandler,
   confirmSaleHandler,
+  deliverOrderHandler,
   listAdminOrdersHandler,
   listMyOrdersHandler,
   listMySalesHandler,
@@ -61,3 +62,5 @@ orderRouter.patch(
 export const adminOrderRouter = Router();
 
 adminOrderRouter.get('/', listAdminOrdersHandler);
+
+adminOrderRouter.patch('/:id/deliver', deliverOrderHandler);

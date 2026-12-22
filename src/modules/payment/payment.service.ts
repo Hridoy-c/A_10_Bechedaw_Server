@@ -12,6 +12,10 @@ import {
   syncRefundedPayment,
   recordFailedPayment,
 } from './payment.record.ts';
+import {
+  getListingSnapshot,
+  isBannedAccount,
+} from './payment.logic.ts';
 
 const orders = () => db.collection('order');
 const listings = () => db.collection('listing');
@@ -115,7 +119,7 @@ export async function createCheckoutSession(
     throw new ServiceError('User account not found.', 404);
   }
 
-  if (buyer.isBanned) {
+  if (isBannedAccount(buyer)) {
     throw new ServiceError('Your account has been restricted.', 403);
   }
 
@@ -155,7 +159,7 @@ export async function createCheckoutSession(
 
   if (
     !seller ||
-    seller.isBanned ||
+    isBannedAccount(seller) ||
     seller.sellerSuspended ||
     seller.sellerStatus !== 'approved'
   ) {
@@ -183,11 +187,14 @@ export async function createCheckoutSession(
   }
 
   const now = new Date();
+  const listingSnapshot = getListingSnapshot(listing);
 
   const orderDocument = {
     buyerId,
     sellerId,
     listingId,
+    title: listingSnapshot.title,
+    image: listingSnapshot.image,
 
     total: amount,
     currency,
@@ -219,12 +226,9 @@ export async function createCheckoutSession(
   try {
     const stripe = getStripe();
 
-    const image =
-      Array.isArray(listing.images) &&
-      typeof listing.images[0] === 'string' &&
-      /^https?:\/\//i.test(listing.images[0])
-        ? [listing.images[0]]
-        : undefined;
+    const image = listingSnapshot.image
+      ? [listingSnapshot.image]
+      : undefined;
 
     const session = await stripe.checkout.sessions.create(
       {
@@ -244,7 +248,7 @@ export async function createCheckoutSession(
               unit_amount: unitAmount,
 
               product_data: {
-                name: String(listing.title ?? 'Bechedaw Listing'),
+                name: listingSnapshot.title,
 
                 description: String(
                   listing.description ?? 'Marketplace purchase',

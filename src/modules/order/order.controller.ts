@@ -5,6 +5,7 @@ import { getAuthenticatedUser } from '../../middleware/require-auth.ts';
 import {
   confirmDeliveryByBuyer,
   confirmOrderBySeller,
+  deliverOrderByAdmin,
   getOrderBySession,
   listAdminOrders,
   listMyOrders,
@@ -66,6 +67,15 @@ export const confirmDeliveryHandler = handle(
 export const listAdminOrdersHandler = handle(
   'Could not load orders.',
   (req) => listAdminOrders(req.query),
+);
+
+// Admin: Mark a paid order as delivered
+export const deliverOrderHandler = handle(
+  'Could not mark this order as delivered.',
+  (req) =>
+    deliverOrderByAdmin(
+      String(req.params.id ?? ''),
+    ),
 );
 
 // Buyer: Get order after Stripe checkout
