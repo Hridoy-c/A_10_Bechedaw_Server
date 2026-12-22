@@ -4,140 +4,125 @@ import { ownerFilter, ServiceError } from '../../lib/admin-helpers.ts';
 import { toOrder } from '../order/order.service.ts';
 import { hydrateReviewAuthors, reviews } from '../review/review.service.ts';
 import { listWishlist } from '../wishlist/wishlist.service.ts';
+import {
+  ORDER_STATUSES,
+  buildAdminStats,
+  buildBuyerStats,
+  buildSellerSales,
+  buildSellerStats,
+  dailyOrderTrendsPipeline,
+  listingCountsPipeline,
+  makeDailyBuckets,
+  makeMonthBuckets,
+  mapCountRows,
+  mapDailyOrderTrends,
+  mapListingCountsRows,
+  mapMonthlyListingTrends,
+  mapMonthlyOrderTrends,
+  mapMonthlyUserSignups,
+  mapOrderPaymentStatusRows,
+  mapOrderStatusRows,
+  mapPaymentTotals,
+  mapPopularCategoriesRows,
+  mapRevenueSeriesFacets,
+  monthlyListingTrendsPipeline,
+  monthlyOrderTrendsPipeline,
+  monthlyUserSignupsPipeline,
+  orderPaymentStatusCountsPipeline,
+  orderStatusCountsPipeline,
+  paymentTotalsPipeline,
+  pendingShipmentsPipeline,
+  popularCategoriesPipeline,
+  revenueSeriesPipeline,
+  revenueSeriesStart,
+  type OrderStatus,
+  type PaymentStatus,
+  type RevenueSeriesFacets,
+} from './overview.query.ts';
 
 const orders = () => db.collection('order');
 const users = () => db.collection('user');
 const listings = () => db.collection('listing');
-const categories = () => db.collection('category');
-
-const PAID = ['paid', 'delivered'];
-const DAY = 86_400_000;
-const RANGES = ['daily', 'weekly', 'monthly'] as const;
-type Range = (typeof RANGES)[number];
+const payments = () => db.collection('payments');
 
 /* -------------------------------- helpers -------------------------------- */
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
 const num = (v: unknown) => Number(v ?? 0) || 0;
 const text = (v: unknown, fallback = '') => (typeof v === 'string' && v.trim() ? v.trim() : fallback);
 const asDate = (v: unknown): Date | null =>
   v instanceof Date ? v : typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? new Date(v) : null;
 
-const paymentOf = (status: unknown) =>
-  status === 'paid' || status === 'delivered'
-    ? 'paid'
-    : status === 'refunded'
-      ? 'refunded'
-      : status === 'cancelled'
-        ? 'failed'
-        : 'pending';
-
-const startOfDay = (d: Date) => new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
-const fmt = (d: Date, opts: Intl.DateTimeFormatOptions) =>
-  d.toLocaleDateString('en-GB', { ...opts, timeZone: 'UTC' });
-
-type Bucket = { label: string; start: Date; end: Date; revenue: number; orders: number };
-const bucket = (label: string, start: Date, end: Date): Bucket => ({ label, start, end, revenue: 0, orders: 0 });
-
-function makeBuckets(range: Range): Bucket[] {
-  const today = startOfDay(new Date());
-  const out: Bucket[] = [];
-
-  if (range === 'daily') {
-    for (let i = 29; i >= 0; i--) {
-      const start = new Date(today.getTime() - i * DAY);
-      out.push(bucket(fmt(start, { day: 'numeric', month: 'short' }), start, new Date(start.getTime() + DAY)));
-    }
-  } else if (range === 'weekly') {
-    const monday = new Date(today.getTime() - ((today.getUTCDay() + 6) % 7) * DAY);
-    for (let i = 11; i >= 0; i--) {
-      const start = new Date(monday.getTime() - i * 7 * DAY);
-      out.push(bucket(fmt(start, { day: 'numeric', month: 'short' }), start, new Date(start.getTime() + 7 * DAY)));
-    }
-  } else {
-    const y = today.getUTCFullYear();
-    const m = today.getUTCMonth();
-    for (let i = 11; i >= 0; i--) {
-      const start = new Date(Date.UTC(y, m - i, 1));
-      out.push(bucket(fmt(start, { month: 'short', year: '2-digit' }), start, new Date(Date.UTC(y, m - i + 1, 1))));
-    }
-  }
-  return out;
+function orderStatusOf(value: unknown): OrderStatus {
+  return typeof value === 'string' && (ORDER_STATUSES as readonly string[]).includes(value)
+    ? (value as OrderStatus)
+    : 'pending';
 }
 
-/** Daily / weekly / monthly revenue from real paid + delivered orders (refunded and cancelled excluded). */
-async function revenueSeries(scope: Document) {
-  const all = Object.fromEntries(RANGES.map((r) => [r, makeBuckets(r)])) as Record<Range, Bucket[]>;
-  const first = new Date(Math.min(...RANGES.map((r) => all[r][0].start.getTime())));
-
-  const docs = await orders()
-    .find(
-      {
-        $and: [
-          scope,
-          { status: { $in: PAID } },
-          { $or: [{ paidAt: { $gte: first } }, { paidAt: { $exists: false }, createdAt: { $gte: first } }] },
-        ],
-      },
-      { projection: { total: 1, paidAt: 1, createdAt: 1 } },
-    )
-    .limit(50_000)
-    .toArray();
-
-  for (const doc of docs) {
-    const date = asDate(doc.paidAt ?? doc.createdAt);
-    if (!date) continue;
-    for (const range of RANGES) {
-      const slot = all[range].find((b) => date >= b.start && date < b.end);
-      if (slot) {
-        slot.revenue += num(doc.total);
-        slot.orders += 1;
-      }
-    }
-  }
-
-  return Object.fromEntries(
-    RANGES.map((r) => [r, all[r].map((b) => ({ label: b.label, revenue: round2(b.revenue), orders: b.orders }))]),
-  ) as Record<Range, { label: string; revenue: number; orders: number }[]>;
+function paymentStatusOf(value: unknown): PaymentStatus {
+  return value === 'paid' || value === 'failed' || value === 'refunded' ? value : 'unpaid';
 }
 
-async function orderStatusCounts(scope: Document) {
-  const rows = await orders()
-    .aggregate([{ $match: scope }, { $group: { _id: '$status', count: { $sum: 1 }, amount: { $sum: '$total' } } }])
-    .toArray();
-
-  const count = (s: string) => rows.filter((r) => r._id === s).reduce((a, r) => a + num(r.count), 0);
-  const amount = (list: string[]) =>
-    rows.filter((r) => list.includes(String(r._id))).reduce((a, r) => a + num(r.amount), 0);
-
-  const status = {
-    pending: count('pending'),
-    paid: count('paid'),
-    delivered: count('delivered'),
-    refunded: count('refunded'),
-    cancelled: count('cancelled'),
-  };
-
-  return {
-    status,
-    total: status.paid + status.delivered + status.refunded + status.cancelled,
-    revenue: round2(amount(PAID)),
-  };
+async function loadOrderStatusCounts(scope: Document) {
+  const rows = await orders().aggregate(orderStatusCountsPipeline(scope)).toArray();
+  return mapOrderStatusRows(rows as { status?: unknown; count?: unknown }[]);
 }
 
-async function listingCounts(scope: Document) {
-  const rows = await listings()
-    .aggregate([{ $match: scope }, { $group: { _id: '$status', count: { $sum: 1 } } }])
-    .toArray();
-  const count = (s: string) => rows.filter((r) => r._id === s).reduce((a, r) => a + num(r.count), 0);
+async function loadPaymentStatusCounts(scope: Document) {
+  const rows = await orders().aggregate(orderPaymentStatusCountsPipeline(scope)).toArray();
+  return mapOrderPaymentStatusRows(rows as { status?: unknown; count?: unknown }[]);
+}
 
-  return {
-    total: rows.reduce((a, r) => a + num(r.count), 0),
-    approved: count('approved'),
-    pending: count('pending'),
-    rejected: count('rejected'),
-    sold: count('sold'),
-  };
+async function loadListingCounts(scope: Document) {
+  const rows = await listings().aggregate(listingCountsPipeline(scope)).toArray();
+  return mapListingCountsRows(rows as { status?: unknown; count?: unknown }[]);
+}
+
+async function loadPaymentTotals(scope: Document) {
+  const rows = await payments().aggregate(paymentTotalsPipeline(scope)).toArray();
+  return mapPaymentTotals(rows[0] as Parameters<typeof mapPaymentTotals>[0]);
+}
+
+async function loadRevenueSeries(scope: Document, now: Date) {
+  const rows = await payments()
+    .aggregate(revenueSeriesPipeline(scope, revenueSeriesStart(now)))
+    .toArray();
+  return mapRevenueSeriesFacets(rows[0] as RevenueSeriesFacets | undefined, now);
+}
+
+async function loadMonthlyUserSignups(months: number, now: Date) {
+  const start = makeMonthBuckets(months, now).start;
+  const rows = await users().aggregate(monthlyUserSignupsPipeline(start)).toArray();
+  return mapMonthlyUserSignups(rows as { key?: unknown; users?: unknown }[], months, now);
+}
+
+async function loadMonthlyListingTrends(months: number, now: Date) {
+  const start = makeMonthBuckets(months, now).start;
+  const rows = await listings().aggregate(monthlyListingTrendsPipeline(start)).toArray();
+  return mapMonthlyListingTrends(rows, months, now);
+}
+
+async function loadDailyOrderTrends(days: number, now: Date) {
+  const start = makeDailyBuckets(days, now)[0].start;
+  const rows = await orders().aggregate(dailyOrderTrendsPipeline(start)).toArray();
+  return mapDailyOrderTrends(rows, days, now);
+}
+
+async function loadMonthlyOrderTrends(months: number, now: Date) {
+  const start = makeMonthBuckets(months, now).start;
+  const rows = await orders().aggregate(monthlyOrderTrendsPipeline(start)).toArray();
+  return mapMonthlyOrderTrends(rows, months, now);
+}
+
+async function loadPendingShipments(scope: Document) {
+  const rows = await orders().aggregate(pendingShipmentsPipeline(scope)).toArray();
+  return mapCountRows(rows as { count?: unknown }[]);
+}
+
+async function loadPopularCategories(limit: number) {
+  const rows = await listings().aggregate(popularCategoriesPipeline(limit)).toArray();
+  return mapPopularCategoriesRows(
+    rows as { id?: unknown; name?: unknown; slug?: unknown; count?: unknown }[],
+  );
 }
 
 async function userNames(ids: unknown[]) {
@@ -159,8 +144,8 @@ function orderRow(doc: Document, names: Map<string, string>) {
     title: text(doc.title, 'Order'),
     image: typeof doc.image === 'string' ? doc.image : null,
     total: num(doc.total),
-    status: String(doc.status ?? 'pending'),
-    paymentStatus: paymentOf(doc.status),
+    status: orderStatusOf(doc.status),
+    paymentStatus: paymentStatusOf(doc.paymentStatus),
     buyerName: names.get(String(doc.buyerId ?? '')) ?? 'Buyer',
     sellerName: names.get(String(doc.sellerId ?? '')) ?? 'Seller',
     createdAt: asDate(doc.createdAt),
@@ -180,49 +165,6 @@ function listingCard(doc: Document) {
   };
 }
 
-async function monthlyUserSignups(months: number) {
-  const now = new Date();
-  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (months - 1), 1));
-
-  const rows = await users()
-    .aggregate([
-      { $match: { role: { $ne: 'admin' }, createdAt: { $gte: start } } },
-      { $group: { _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } }, count: { $sum: 1 } } },
-    ])
-    .toArray();
-  const byKey = new Map(rows.map((r) => [String(r._id), num(r.count)]));
-
-  return Array.from({ length: months }, (_, i) => {
-    const d = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + i, 1));
-    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
-    return { label: fmt(d, { month: 'short', year: '2-digit' }), users: byKey.get(key) ?? 0 };
-  });
-}
-
-async function dailyOrders(days: number) {
-  const start = new Date(startOfDay(new Date()).getTime() - (days - 1) * DAY);
-  const docs = await orders()
-    .find({ status: { $ne: 'pending' }, createdAt: { $gte: start } }, { projection: { status: 1, createdAt: 1 } })
-    .limit(50_000)
-    .toArray();
-
-  const points = Array.from({ length: days }, (_, i) => {
-    const d = new Date(start.getTime() + i * DAY);
-    return { key: d.toISOString().slice(0, 10), label: fmt(d, { day: 'numeric', month: 'short' }), successful: 0, other: 0 };
-  });
-  const byKey = new Map(points.map((p) => [p.key, p]));
-
-  for (const doc of docs) {
-    const date = asDate(doc.createdAt);
-    const point = date ? byKey.get(date.toISOString().slice(0, 10)) : undefined;
-    if (!point) continue;
-    if (PAID.includes(String(doc.status))) point.successful += 1;
-    else point.other += 1;
-  }
-
-  return points.map(({ label, successful, other }) => ({ label, successful, other }));
-}
-
 /* --------------------------------- admin --------------------------------- */
 
 type ActivityType = 'user' | 'seller_application' | 'listing' | 'order' | 'payment';
@@ -237,16 +179,25 @@ type Activity = {
 };
 
 export async function getAdminOverview() {
+  const now = new Date();
+  const months = 6;
+  const days = 14;
+
   const [
     totalUsers,
     totalSellers,
     listingStats,
     orderStats,
+    paymentTotals,
+    paymentStatusCounts,
     pendingSellerApplications,
     lowRatedReviews,
     userGrowth,
+    monthlyListings,
     ordersSeries,
+    monthlyOrders,
     revenue,
+    popularCategories,
     recentDocs,
     recentUsers,
     recentApps,
@@ -255,14 +206,19 @@ export async function getAdminOverview() {
   ] = await Promise.all([
     users().countDocuments({ role: { $ne: 'admin' } }),
     users().countDocuments({ role: 'seller', sellerStatus: 'approved' }),
-    listingCounts({}),
-    orderStatusCounts({}),
+    loadListingCounts({}),
+    loadOrderStatusCounts({}),
+    loadPaymentTotals({}),
+    loadPaymentStatusCounts({}),
     users().countDocuments({ sellerStatus: 'pending', role: { $ne: 'admin' }, banned: { $ne: true } }),
     reviews().countDocuments({ rating: { $lte: 2 } }),
-    monthlyUserSignups(6),
-    dailyOrders(14),
-    revenueSeries({}),
-    orders().find({ status: { $ne: 'pending' } }).sort({ createdAt: -1, _id: -1 }).limit(8).toArray(),
+    loadMonthlyUserSignups(months, now),
+    loadMonthlyListingTrends(months, now),
+    loadDailyOrderTrends(days, now),
+    loadMonthlyOrderTrends(months, now),
+    loadRevenueSeries({}, now),
+    loadPopularCategories(8),
+    orders().find({}).sort({ createdAt: -1, _id: -1 }).limit(8).toArray(),
     users()
       .find({ role: { $ne: 'admin' }, createdAt: { $type: 'date' } }, { projection: { name: 1, createdAt: 1 } })
       .sort({ createdAt: -1 })
@@ -282,7 +238,10 @@ export async function getAdminOverview() {
       .limit(5)
       .toArray(),
     orders()
-      .find({ status: { $in: PAID }, paidAt: { $type: 'date' } }, { projection: { title: 1, total: 1, paidAt: 1 } })
+      .find(
+        { paymentStatus: 'paid', paidAt: { $type: 'date' } },
+        { projection: { title: 1, total: 1, paidAt: 1 } },
+      )
       .sort({ paidAt: -1 })
       .limit(5)
       .toArray(),
@@ -355,16 +314,19 @@ export async function getAdminOverview() {
   activities.sort((a, b) => b.date.getTime() - a.date.getTime());
 
   return {
-    stats: {
+    stats: buildAdminStats({
       totalUsers,
       totalSellers,
-      totalListings: listingStats.total,
-      totalOrders: orderStats.total,
-      totalRevenue: orderStats.revenue,
+      listingStats,
+      orderStats,
+      paymentTotals,
       pendingSellerApplications,
-    },
+    }),
+    paymentSummary: paymentTotals,
     revenue,
     ordersSeries,
+    monthlyOrders,
+    monthlyListings,
     userGrowth,
     listingStatus: {
       approved: listingStats.approved,
@@ -372,17 +334,14 @@ export async function getAdminOverview() {
       rejected: listingStats.rejected,
       sold: listingStats.sold,
     },
-    paymentStatus: {
-      paid: orderStats.status.paid + orderStats.status.delivered,
-      pending: orderStats.status.pending,
-      failed: orderStats.status.cancelled,
-      refunded: orderStats.status.refunded,
-    },
+    orderStatus: orderStats.counts,
+    paymentStatus: paymentStatusCounts,
+    popularCategories,
     pending: {
       sellerApplications: pendingSellerApplications,
       listings: listingStats.pending,
       lowRatedReviews,
-      failedPayments: orderStats.status.cancelled,
+      failedPayments: paymentStatusCounts.failed,
     },
     recentOrders,
     activities: activities.slice(0, 10),
@@ -426,28 +385,36 @@ async function sellerReviewStats(sellerId: string) {
 
 export async function getSellerOverview(sellerId: string) {
   const scope = ownerFilter(sellerId, ['sellerId']);
+  const now = new Date();
 
-  const [seller, listingStats, orderStats, revenue, reviewStats, listingDocs, orderDocs] = await Promise.all([
+  const [
+    seller,
+    listingStats,
+    orderStats,
+    totals,
+    pendingShipments,
+    revenue,
+    reviewStats,
+    listingDocs,
+    orderDocs,
+  ] = await Promise.all([
     users().findOne(
       { _id: new ObjectId(sellerId) },
       { projection: { name: 1, businessName: 1, image: 1, sellerStatus: 1, sellerSuspended: 1, banned: 1 } },
     ),
-    listingCounts(scope),
-    orderStatusCounts(scope),
-    revenueSeries(scope),
+    loadListingCounts(scope),
+    loadOrderStatusCounts(scope),
+    loadPaymentTotals(scope),
+    loadPendingShipments(scope),
+    loadRevenueSeries(scope, now),
     sellerReviewStats(sellerId),
     listings().find(scope).sort({ createdAt: -1 }).limit(5).toArray(),
-    orders()
-      .find({ $and: [scope, { status: { $ne: 'pending' } }] })
-      .sort({ createdAt: -1, _id: -1 })
-      .limit(6)
-      .toArray(),
+    orders().find(scope).sort({ createdAt: -1, _id: -1 }).limit(6).toArray(),
   ]);
 
   if (!seller) throw new ServiceError('Seller not found.', 404);
 
   const names = await userNames(orderDocs.map((d) => d.buyerId));
-  const s = orderStats.status;
 
   return {
     profile: {
@@ -458,22 +425,9 @@ export async function getSellerOverview(sellerId: string) {
       suspended: Boolean(seller.sellerSuspended),
       banned: Boolean(seller.banned),
     },
-    stats: {
-      totalListings: listingStats.total,
-      activeListings: listingStats.approved,
-      pendingListings: listingStats.pending,
-      totalOrders: orderStats.total,
-      totalRevenue: orderStats.revenue,
-      totalReviews: reviewStats.total,
-    },
-    sales: {
-      totalSales: s.paid + s.delivered,
-      completed: s.delivered,
-      pending: s.paid,
-      cancelled: s.cancelled,
-      refunded: s.refunded,
-    },
-    orderStatus: s,
+    stats: buildSellerStats(listingStats, orderStats, totals, pendingShipments, reviewStats.total),
+    sales: buildSellerSales(orderStats, totals, pendingShipments),
+    orderStatus: orderStats.counts,
     revenue,
     recentListings: listingDocs.map((l) => ({
       ...listingCard(l),
@@ -490,15 +444,24 @@ export async function getSellerOverview(sellerId: string) {
 
 export async function getBuyerOverview(userId: string) {
   const owner = ownerFilter(userId, ['buyerId', 'userId']);
+  const paymentScope = ownerFilter(userId, ['buyerId']);
+  const reviewScope = ownerFilter(userId, ['buyerId']);
   const notOwn = { sellerId: { $nin: [userId, new ObjectId(userId)] } };
 
-  const [orderStats, recentDocs, deliveredDocs, wishlist, featured, recent, popular] = await Promise.all([
-    orderStatusCounts(owner),
-    orders()
-      .find({ ...owner, status: { $ne: 'pending' } })
-      .sort({ createdAt: -1, _id: -1 })
-      .limit(6)
-      .toArray(),
+  const [
+    orderStats,
+    totals,
+    recentDocs,
+    deliveredDocs,
+    wishlist,
+    featured,
+    recent,
+    popularCategories,
+    recentReviews,
+  ] = await Promise.all([
+    loadOrderStatusCounts(owner),
+    loadPaymentTotals(paymentScope),
+    orders().find(owner).sort({ createdAt: -1, _id: -1 }).limit(6).toArray(),
     orders()
       .find({ ...owner, status: 'delivered' })
       .sort({ deliveredAt: -1, createdAt: -1 })
@@ -507,14 +470,13 @@ export async function getBuyerOverview(userId: string) {
     listWishlist(userId),
     listings().find({ status: 'approved', isFeatured: true, ...notOwn }).sort({ createdAt: -1 }).limit(4).toArray(),
     listings().find({ status: 'approved', ...notOwn }).sort({ createdAt: -1 }).limit(4).toArray(),
-    listings()
-      .aggregate([
-        { $match: { status: 'approved' } },
-        { $group: { _id: '$categoryId', count: { $sum: 1 } } },
-        { $sort: { count: -1 } },
-        { $limit: 8 },
-      ])
-      .toArray(),
+    loadPopularCategories(6),
+    reviews()
+      .find(reviewScope)
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(4)
+      .toArray()
+      .then((docs) => hydrateReviewAuthors(docs)),
   ]);
 
   const names = await userNames(recentDocs.map((d) => d.sellerId));
@@ -528,39 +490,16 @@ export async function getBuyerOverview(userId: string) {
   const reviewedIds = new Set(reviewed.map((r) => String(r.orderId)));
   const toReview = deliveredDocs.filter((d) => !reviewedIds.has(String(d._id)));
 
-  const categoryIds = popular
-    .map((row) => String(row._id ?? ''))
-    .filter((id) => ObjectId.isValid(id))
-    .flatMap((id) => [id, new ObjectId(id)]);
-  const categoryDocs = categoryIds.length
-    ? await categories()
-        .find({ _id: { $in: categoryIds.filter((v): v is ObjectId => v instanceof ObjectId) }, active: { $ne: false } })
-        .toArray()
-    : [];
-  const categoryById = new Map(categoryDocs.map((c) => [String(c._id), c]));
-  const popularCategories = popular.flatMap((row) => {
-    const category = categoryById.get(String(row._id));
-    return category
-      ? [{ id: String(category._id), name: text(category.name), slug: text(category.slug), count: num(row.count) }]
-      : [];
-  });
-
-  const s = orderStats.status;
-
   return {
-    stats: {
-      totalOrders: orderStats.total,
-      activeOrders: s.paid,
-      completedOrders: s.delivered,
-      wishlistItems: wishlist.total,
-    },
-    orderStatus: s,
+    stats: buildBuyerStats(orderStats, totals, wishlist.total),
+    orderStatus: orderStats.counts,
     recentOrders: recentDocs.map((d) => orderRow(d, names)),
+    recentReviews,
     wishlist: wishlist.data.filter((item) => item.listing).slice(0, 4),
     recommended: {
       featured: featured.map(listingCard),
       recent: recent.map(listingCard),
-      categories: popularCategories.slice(0, 6),
+      categories: popularCategories,
     },
     reviewReminders: toReview.slice(0, 4).map((d) => ({ ...toOrder(d as never), review: null })),
     reviewReminderTotal: toReview.length,
