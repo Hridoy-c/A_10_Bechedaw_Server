@@ -4,6 +4,7 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { ObjectId, type Document } from 'mongodb';
 import { db } from '../config/db.ts';
 import { ServiceError } from '../lib/admin-helpers.ts';
+import { getSellerAccessError } from '../lib/authorization.ts';
 
 const AUTH_URL = (process.env.AUTH_URL ?? 'http://localhost:3000').replace(/\/$/, '');
 
@@ -82,14 +83,9 @@ export async function requireSeller(req: Request, res: Response, next: NextFunct
   const result = await authenticate(req);
   if (!result.ok) return sendFailure(res, result);
 
-  if (result.user.role !== 'seller') {
-    return res.status(403).json({ error: 'Seller access required.' });
-  }
-  if (result.user.sellerStatus !== 'approved') {
-    return res.status(403).json({ error: 'Approved seller access required.' });
-  }
-  if (result.user.sellerSuspended) {
-    return res.status(403).json({ error: 'This seller account is suspended.' });
+  const accessError = getSellerAccessError(result.user);
+  if (accessError) {
+    return res.status(accessError.status).json({ error: accessError.message });
   }
 
   res.locals.authUser = result.user;

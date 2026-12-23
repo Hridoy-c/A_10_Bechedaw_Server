@@ -3,20 +3,19 @@ import type { ClientSession } from 'mongodb';
 import { ObjectId as ObjectIdValue } from 'mongodb';
 
 import { db, withConsistentWrites } from '../../config/db.ts';
-import { ServiceError, str, toObjectId } from '../../lib/admin-helpers.ts';
+import { ServiceError, toObjectId } from '../../lib/admin-helpers.ts';
 import {
   signedDocumentUrl,
   uploadVerificationDocument,
   type VerificationDocument,
 } from '../../lib/verification-document.ts';
-
-export type ApplicationStatus =
-  | 'none'
-  | 'pending'
-  | 'approved'
-  | 'rejected'
-  | 'suspended'
-  | 'banned';
+import {
+  getSellerApplicationEligibilityError,
+  isDuplicateEmailApplication,
+  resolveSellerApplicationStatus,
+  sellerApplicationOwnerFilter,
+  validateSellerApplicationInput,
+} from './seller-application.logic.ts';
 
 const USER_FIELDS = {
   name: 1,
@@ -37,39 +36,6 @@ const USER_FIELDS = {
 
 const users = () => db.collection('user');
 export const sellerApplications = () => db.collection('sellerApplications');
-
-function requiredText(value: unknown, name: string, min: number, max: number) {
-  const text = str(value);
-  if (!text) throw new ServiceError(`${name} is required.`, 400);
-  if (text.length < min || text.length > max) {
-    throw new ServiceError(`${name} must be ${min}-${max} characters.`, 400);
-  }
-  return text;
-}
-
-function optionalText(value: unknown, name: string, max: number) {
-  if (value === undefined || value === null || value === '') return null;
-  const text = str(value);
-  if (!text || text.length > max) {
-    throw new ServiceError(`${name} must be text of at most ${max} characters.`, 400);
-  }
-  return text;
-}
-
-function statusOf(user: WithId<Document>, fallback?: unknown): ApplicationStatus {
-  if (user.banned) return 'banned';
-  if (user.sellerSuspended) return 'suspended';
-
-  const status = user.sellerStatus ?? fallback;
-  if (
-    status === 'pending' ||
-    status === 'approved' ||
-    status === 'rejected'
-  ) {
-    return status;
-  }
-  return 'none';
-}
 
 function serializeDocuments(value: unknown, includeDownloadUrls: boolean) {
   if (!Array.isArray(value)) return [];
@@ -117,7 +83,7 @@ function serializeApplication(
   user: WithId<Document>,
   includeDownloadUrls: boolean,
 ) {
-  const status = statusOf(user, application?.status);
+  const status = resolveSellerApplicationStatus(user, application?.status);
 
   return {
     id: application ? String(application._id ?? '') : String(user._id),
@@ -166,44 +132,24 @@ export async function createSellerApplication(
   body: Record<string, unknown>,
 ) {
   const user = await findUser(userId);
+  const owner = sellerApplicationOwnerFilter(String(user._id));
+  const existing = await sellerApplications().findOne(owner);
 
-  if (user.role === 'admin') {
-    throw new ServiceError('Admin accounts cannot apply to become sellers.', 403);
-  }
-  if (user.banned || user.sellerSuspended) {
-    throw new ServiceError('This account cannot submit a seller application.', 403);
-  }
-  if (user.role === 'seller' && statusOf(user) === 'approved') {
-    throw new ServiceError('This account is already an approved seller.', 409);
-  }
-
-  const existing = await sellerApplications().findOne({ userId: String(user._id) });
-  if (existing && statusOf(user, existing.status) === 'pending') {
-    throw new ServiceError('A seller application is already pending.', 409);
+  const eligibilityError = getSellerApplicationEligibilityError(user, existing);
+  if (eligibilityError) {
+    throw new ServiceError(eligibilityError.message, eligibilityError.status);
   }
   // A seller signup can succeed while the application POST fails. In that case
   // the account is pending but no application document exists yet, so allow the
   // applicant to complete the second step instead of locking them out.
 
-  const businessName = requiredText(body.businessName, 'Business name', 2, 120);
-  const businessDescription = requiredText(
-    body.businessDescription,
-    'Business description',
-    10,
-    1000,
-  );
-  const address = requiredText(
-    body.businessAddress ?? body.address,
-    'Business address',
-    5,
-    200,
-  );
-  const phone = requiredText(body.phone, 'Phone number', 5, 30);
-  const nidNumber = optionalText(body.nidNumber, 'NID number', 50);
-
-  if (body.termsAccepted !== true) {
-    throw new ServiceError('You must accept the terms and conditions.', 400);
-  }
+  const {
+    businessName,
+    businessDescription,
+    address,
+    phone,
+    nidNumber,
+  } = validateSellerApplicationInput(body);
 
   const document: VerificationDocument = await uploadVerificationDocument(
     body.document,
@@ -211,18 +157,19 @@ export async function createSellerApplication(
     body.documentName,
   );
 
+  const normalizedEmail = String(user.email ?? '').toLowerCase();
   const duplicateEmail = await sellerApplications().findOne({
-    email: String(user.email ?? '').toLowerCase(),
-    userId: { $ne: String(user._id) },
+    email: normalizedEmail,
+    userId: { $ne: owner.userId },
   });
-  if (duplicateEmail) {
+  if (isDuplicateEmailApplication(duplicateEmail, owner.userId, normalizedEmail)) {
     throw new ServiceError('An application already exists for this email.', 409);
   }
 
   const now = new Date();
   const application: Document = {
-    userId: String(user._id),
-    email: String(user.email ?? '').toLowerCase(),
+    userId: owner.userId,
+    email: normalizedEmail,
     businessName,
     businessDescription,
     nidNumber,
@@ -242,7 +189,7 @@ export async function createSellerApplication(
   try {
     return await withConsistentWrites(async (session) => {
       await sellerApplications().replaceOne(
-        { userId: String(user._id) },
+        owner,
         application,
         { upsert: true, session },
       );
@@ -277,7 +224,7 @@ export async function createSellerApplication(
       const { _id, ...restore } = previous;
       await sellerApplications().replaceOne({ _id }, restore);
     } else {
-      await sellerApplications().deleteOne({ userId: String(user._id) });
+      await sellerApplications().deleteOne(owner);
     }
     throw error;
   }
@@ -286,13 +233,13 @@ export async function createSellerApplication(
 /** GET /api/seller/application-status */
 export async function getMyApplication(userId: string) {
   const user = await findUser(userId);
-  const application = await sellerApplications().findOne({
-    userId: String(user._id),
-  });
+  const application = await sellerApplications().findOne(
+    sellerApplicationOwnerFilter(String(user._id)),
+  );
 
   const source =
     application ??
-    (statusOf(user) !== 'none'
+    (resolveSellerApplicationStatus(user) !== 'none'
       ? {
           _id: user._id,
           businessName: user.businessName,
@@ -306,7 +253,7 @@ export async function getMyApplication(userId: string) {
       : null);
 
   return {
-    status: statusOf(user, application?.status),
+    status: resolveSellerApplicationStatus(user, application?.status),
     application: source
       ? serializeApplication(source, user, false)
       : null,
@@ -316,9 +263,9 @@ export async function getMyApplication(userId: string) {
 /** Admin-only application detail with short-lived signed document URLs. */
 export async function loadAdminApplication(userId: string) {
   const user = await findUser(userId);
-  const application = await sellerApplications().findOne({
-    userId: String(user._id),
-  });
+  const application = await sellerApplications().findOne(
+    sellerApplicationOwnerFilter(String(user._id)),
+  );
 
   const source =
     application ??
