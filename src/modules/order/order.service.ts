@@ -20,7 +20,9 @@ import {
   adminOrderStatsPipeline,
   buildAdminOrderFilter,
   getAdminDeliveryBlockReason,
+  getOrderTransitionBlockReason,
   isOrderOwnedBy,
+  isOrderTransitionIdempotent,
   mapAdminOrderStats,
   ORDER_STATUSES,
   visiblePaidOrdersFilter,
@@ -29,10 +31,6 @@ import {
 export const orders = () => db.collection('order');
 
 const users = () => db.collection('user');
-
-function isPaidOrder(doc: Document): boolean {
-  return doc.paymentStatus === 'paid';
-}
 
 export function toOrder(doc: WithId<Document>) {
   return {
@@ -87,6 +85,33 @@ async function loadUserNames(ids: unknown[]) {
         : 'User',
     ]),
   );
+}
+
+async function loadSellerSummary(sellerId: unknown) {
+  const id = String(sellerId ?? '');
+  if (!ObjectId.isValid(id)) {
+    return { id, name: 'Seller', businessName: null, image: null };
+  }
+
+  const seller = await users().findOne(
+    { _id: new ObjectId(id) },
+    { projection: { name: 1, businessName: 1, image: 1 } },
+  );
+
+  const name =
+    typeof seller?.name === 'string' && seller.name.trim()
+      ? seller.name.trim()
+      : 'Seller';
+  const businessName =
+    typeof seller?.businessName === 'string' && seller.businessName.trim()
+      ? seller.businessName.trim()
+      : null;
+  const image =
+    typeof seller?.image === 'string' && seller.image.trim()
+      ? seller.image
+      : null;
+
+  return { id, name, businessName, image };
 }
 
 async function syncPendingOrders(ownerQuery: Document) {
@@ -167,6 +192,39 @@ export async function listMyOrders(
       review: reviewByOrderId.get(String(doc._id)) ?? null,
     })),
     ...pageMeta(total, page, limit),
+  };
+}
+
+/**
+ * GET /api/orders/my/:id
+ * Buyer order detail. Ownership is enforced in the database query.
+ */
+export async function getMyOrder(userId: string, orderIdText: string) {
+  const orderId = toObjectId(orderIdText);
+
+  const filter: Document = {
+    _id: orderId,
+    ...ownerFilter(userId, ['buyerId', 'userId']),
+    ...visiblePaidOrdersFilter(),
+  };
+
+  const doc = await orders().findOne(filter);
+  if (!doc) {
+    throw new ServiceError('Order not found.', 404);
+  }
+
+  const [seller, review] = await Promise.all([
+    loadSellerSummary(doc.sellerId),
+    reviews().findOne({ orderId: doc._id }),
+  ]);
+
+  return {
+    order: {
+      ...toOrder(doc),
+      sellerName: seller.businessName ?? seller.name,
+      seller,
+      review: review ? formatReview(review) : null,
+    },
   };
 }
 
@@ -261,24 +319,15 @@ export async function confirmOrderBySeller(
       );
     }
 
-    if (existing.status === 'confirmed') {
+    if (isOrderTransitionIdempotent(existing, 'confirm-sale')) {
       return {
         order: toOrder(existing),
       };
     }
 
-    if (existing.paymentStatus !== 'paid') {
-      throw new ServiceError(
-        `This order cannot be confirmed because payment status is "${existing.paymentStatus ?? 'unpaid'}".`,
-        409,
-      );
-    }
-
-    if (existing.status !== 'pending') {
-      throw new ServiceError(
-        `This order cannot be confirmed because its current status is "${existing.status}". Only pending orders can be confirmed.`,
-        409,
-      );
+    const blockReason = getOrderTransitionBlockReason(existing, 'confirm-sale');
+    if (blockReason) {
+      throw new ServiceError(blockReason.message, blockReason.status);
     }
 
     throw new ServiceError(
@@ -344,22 +393,13 @@ export async function shipOrderBySeller(
       );
     }
 
-    if (existing.status === 'shipped') {
+    if (isOrderTransitionIdempotent(existing, 'ship-sale')) {
       return { order: toOrder(existing) };
     }
 
-    if (existing.status !== 'confirmed') {
-      throw new ServiceError(
-        'Only confirmed orders can be marked as shipped.',
-        409,
-      );
-    }
-
-    if (!isPaidOrder(existing)) {
-      throw new ServiceError(
-        'This order has not been paid.',
-        409,
-      );
+    const blockReason = getOrderTransitionBlockReason(existing, 'ship-sale');
+    if (blockReason) {
+      throw new ServiceError(blockReason.message, blockReason.status);
     }
 
     throw new ServiceError(
@@ -422,22 +462,16 @@ export async function confirmDeliveryByBuyer(
       );
     }
 
-    if (existing.status === 'delivered') {
+    if (isOrderTransitionIdempotent(existing, 'confirm-delivery')) {
       return { order: toOrder(existing) };
     }
 
-    if (existing.status !== 'shipped') {
-      throw new ServiceError(
-        'Only shipped orders can be marked as delivered.',
-        409,
-      );
-    }
-
-    if (!isPaidOrder(existing)) {
-      throw new ServiceError(
-        'This order has not been paid.',
-        409,
-      );
+    const blockReason = getOrderTransitionBlockReason(
+      existing,
+      'confirm-delivery',
+    );
+    if (blockReason) {
+      throw new ServiceError(blockReason.message, blockReason.status);
     }
 
     throw new ServiceError(

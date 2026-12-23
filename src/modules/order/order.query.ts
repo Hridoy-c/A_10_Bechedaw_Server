@@ -152,6 +152,73 @@ export function mapAdminOrderStats(facet: AdminOrderStatsFacet | undefined) {
   };
 }
 
+export type OrderTransition =
+  | 'confirm-sale'
+  | 'ship-sale'
+  | 'confirm-delivery';
+
+/** Returns true when the requested transition already happened and is a no-op. */
+export function isOrderTransitionIdempotent(
+  order: object,
+  transition: OrderTransition,
+): boolean {
+  const status = String((order as { status?: unknown }).status ?? '');
+  if (transition === 'confirm-sale') return status === 'confirmed';
+  if (transition === 'ship-sale') return status === 'shipped';
+  return status === 'delivered';
+}
+
+/**
+ * Returns why an order transition is invalid for an owned order, or null when
+ * the order is eligible. This is evaluated after ownership checks.
+ */
+export function getOrderTransitionBlockReason(
+  order: object,
+  transition: OrderTransition,
+): { status: number; message: string } | null {
+  const value = order as {
+    status?: unknown;
+    paymentStatus?: unknown;
+  };
+  const status = String(value.status ?? '');
+  const paymentStatus = String(value.paymentStatus ?? 'unpaid');
+
+  if (transition === 'confirm-sale') {
+    if (paymentStatus !== 'paid') {
+      return {
+        status: 409,
+        message: `This order cannot be confirmed because payment status is "${paymentStatus}".`,
+      };
+    }
+    if (status !== 'pending') {
+      return {
+        status: 409,
+        message: `This order cannot be confirmed because its current status is "${status}". Only pending orders can be confirmed.`,
+      };
+    }
+    return null;
+  }
+
+  if (status !== (transition === 'ship-sale' ? 'confirmed' : 'shipped')) {
+    return {
+      status: 409,
+      message:
+        transition === 'ship-sale'
+          ? 'Only confirmed orders can be marked as shipped.'
+          : 'Only shipped orders can be marked as delivered.',
+    };
+  }
+
+  if (paymentStatus !== 'paid') {
+    return {
+      status: 409,
+      message: 'This order has not been paid.',
+    };
+  }
+
+  return null;
+}
+
 /**
  * Returns why an order cannot be marked delivered by an admin, or null when
  * the transition is allowed.

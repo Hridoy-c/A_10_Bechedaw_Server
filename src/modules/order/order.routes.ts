@@ -10,6 +10,7 @@ import {
   confirmDeliveryHandler,
   confirmSaleHandler,
   deliverOrderHandler,
+  getMyOrderHandler,
   listAdminOrdersHandler,
   listMyOrdersHandler,
   listMySalesHandler,
@@ -23,6 +24,8 @@ export const orderRouter = Router();
 
 // Buyer routes
 orderRouter.get('/my', requireAuth, listMyOrdersHandler);
+
+orderRouter.get('/my/:id', requireAuth, getMyOrderHandler);
 
 orderRouter.patch(
   '/my/:id/confirm-delivery',

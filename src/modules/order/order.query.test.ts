@@ -10,7 +10,9 @@ import {
   adminOrderStatsPipeline,
   buildAdminOrderFilter,
   getAdminDeliveryBlockReason,
+  getOrderTransitionBlockReason,
   isOrderOwnedBy,
+  isOrderTransitionIdempotent,
   mapAdminOrderStats,
   visiblePaidOrdersFilter,
 } from './order.query.ts';
@@ -85,6 +87,98 @@ describe('isOrderOwnedBy', () => {
     assert.equal(
       isOrderOwnedBy({ userId: ownerId }, ['buyerId', 'userId'], id),
       true,
+    );
+  });
+});
+
+describe('order workflow transitions', () => {
+  it('allows valid paid transitions', () => {
+    assert.equal(
+      getOrderTransitionBlockReason(
+        { status: 'pending', paymentStatus: 'paid' },
+        'confirm-sale',
+      ),
+      null,
+    );
+    assert.equal(
+      getOrderTransitionBlockReason(
+        { status: 'confirmed', paymentStatus: 'paid' },
+        'ship-sale',
+      ),
+      null,
+    );
+    assert.equal(
+      getOrderTransitionBlockReason(
+        { status: 'shipped', paymentStatus: 'paid' },
+        'confirm-delivery',
+      ),
+      null,
+    );
+  });
+
+  it('blocks invalid statuses and unpaid transitions', () => {
+    assert.deepEqual(
+      getOrderTransitionBlockReason(
+        { status: 'pending', paymentStatus: 'unpaid' },
+        'confirm-sale',
+      ),
+      {
+        status: 409,
+        message:
+          'This order cannot be confirmed because payment status is "unpaid".',
+      },
+    );
+    assert.deepEqual(
+      getOrderTransitionBlockReason(
+        { status: 'pending', paymentStatus: 'paid' },
+        'ship-sale',
+      ),
+      {
+        status: 409,
+        message: 'Only confirmed orders can be marked as shipped.',
+      },
+    );
+    assert.deepEqual(
+      getOrderTransitionBlockReason(
+        { status: 'confirmed', paymentStatus: 'paid' },
+        'confirm-delivery',
+      ),
+      {
+        status: 409,
+        message: 'Only shipped orders can be marked as delivered.',
+      },
+    );
+    assert.deepEqual(
+      getOrderTransitionBlockReason(
+        { status: 'confirmed', paymentStatus: 'unpaid' },
+        'ship-sale',
+      ),
+      {
+        status: 409,
+        message: 'This order has not been paid.',
+      },
+    );
+  });
+
+  it('treats repeated compatible transitions as idempotent', () => {
+    assert.equal(
+      isOrderTransitionIdempotent({ status: 'confirmed' }, 'confirm-sale'),
+      true,
+    );
+    assert.equal(
+      isOrderTransitionIdempotent({ status: 'shipped' }, 'ship-sale'),
+      true,
+    );
+    assert.equal(
+      isOrderTransitionIdempotent(
+        { status: 'delivered' },
+        'confirm-delivery',
+      ),
+      true,
+    );
+    assert.equal(
+      isOrderTransitionIdempotent({ status: 'pending' }, 'ship-sale'),
+      false,
     );
   });
 });

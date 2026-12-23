@@ -6,6 +6,7 @@ import {
   confirmDeliveryByBuyer,
   confirmOrderBySeller,
   deliverOrderByAdmin,
+  getMyOrder,
   getOrderBySession,
   listAdminOrders,
   listMyOrders,
@@ -20,6 +21,16 @@ export const listMyOrdersHandler = handle(
     listMyOrders(
       getAuthenticatedUser(res).id,
       req.query,
+    ),
+);
+
+// Buyer: GET one own order
+export const getMyOrderHandler = handle(
+  'Could not load this order.',
+  (req, res) =>
+    getMyOrder(
+      getAuthenticatedUser(res).id,
+      String(req.params.id ?? ''),
     ),
 );
 
