@@ -99,6 +99,88 @@ async function topSellers(limit: number, approved: Document) {
     .slice(0, limit);
 }
 
+function testimonialName(doc: Document | undefined, fallback: string): string {
+  if (!doc) return fallback;
+  const name = text(doc.name, text(doc.fullName, fallback));
+  return name;
+}
+
+function testimonialFirstImage(doc: Document | undefined): string | null {
+  if (!doc) return null;
+  const images = Array.isArray(doc.images)
+    ? doc.images.filter((value): value is string => typeof value === 'string' && Boolean(value.trim()))
+    : [];
+  if (images[0]) return images[0];
+  return typeof doc.image === 'string' && doc.image.trim() ? doc.image.trim() : null;
+}
+
+function idFilter(values: string[]): Document {
+  const ids: Array<string | ObjectId> = [];
+  const seen = new Set<string>();
+  for (const value of values) {
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    ids.push(value);
+    if (ObjectId.isValid(value)) ids.push(new ObjectId(value));
+  }
+  return { _id: { $in: ids } };
+}
+
+/**
+ * Real order-backed reviews only. There is no approval/status field on
+ * `review`; records are only created after a delivered order. When there are
+ * no usable reviews the homepage omits the testimonials section.
+ */
+async function recentTestimonials(limit = 6) {
+  const docs = await reviews()
+    .find({
+      rating: { $gte: 4, $lte: 5 },
+      comment: { $type: 'string', $regex: /\S/ },
+    })
+    .sort({ createdAt: -1, _id: -1 })
+    .limit(limit)
+    .toArray();
+
+  if (!docs.length) return [];
+
+  const buyerIds = docs.map((doc) => String(doc.buyerId ?? '')).filter(Boolean);
+  const listingIds = docs.map((doc) => String(doc.listingId ?? '')).filter(Boolean);
+  const [buyers, listingDocs] = await Promise.all([
+    buyerIds.length
+      ? users()
+          .find(idFilter(buyerIds), { projection: { name: 1, fullName: 1, image: 1 } })
+          .toArray()
+      : Promise.resolve([]),
+    listingIds.length
+      ? listings()
+          .find(idFilter(listingIds), { projection: { title: 1, images: 1, image: 1 } })
+          .toArray()
+      : Promise.resolve([]),
+  ]);
+
+  const buyerBy = new Map(buyers.map((buyer) => [String(buyer._id), buyer]));
+  const listingBy = new Map(listingDocs.map((listing) => [String(listing._id), listing]));
+
+  return docs
+    .map((doc) => {
+      const comment = text(doc.comment);
+      if (!comment) return null;
+      const buyer = buyerBy.get(String(doc.buyerId ?? ''));
+      const listing = listingBy.get(String(doc.listingId ?? ''));
+      return {
+        id: String(doc._id),
+        author: testimonialName(buyer, 'Bechedaw buyer'),
+        authorImage: typeof buyer?.image === 'string' && buyer.image ? buyer.image : null,
+        rating: Math.min(5, Math.max(1, Number(doc.rating) || 5)),
+        comment: comment.slice(0, 600),
+        date: doc.createdAt instanceof Date ? doc.createdAt.toISOString() : null,
+        productName: listing ? text(listing.title) : null,
+        productImage: testimonialFirstImage(listing),
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+}
+
 /* GET /api/public/home: everything the home page needs, in one request. */
 export async function getHomeData() {
     const hidden = await hiddenSellerIds();
@@ -119,6 +201,7 @@ export async function getHomeData() {
     under20k,
     under50k,
     sellers,
+    testimonials,
   ] = await Promise.all([
     listings().countDocuments(APPROVED),
     users().countDocuments({ sellerStatus: 'approved', banned: { $ne: true }, sellerSuspended: { $ne: true } }),
@@ -140,6 +223,7 @@ export async function getHomeData() {
     listings().countDocuments({ ...APPROVED, price: { $lte: 20000 } }),
     listings().countDocuments({ ...APPROVED, price: { $lte: 50000 } }),
     topSellers(3, APPROVED),
+    recentTestimonials(6),
   ]);
 
   const countBy = new Map(categoryCounts.map((c) => [c._id, c.count]));
@@ -164,5 +248,6 @@ export async function getHomeData() {
     popular: popularDocs[0] ? toCard(popularDocs[0]) : null,
     budget: { under5k, under20k, under50k },
     sellers,
+    testimonials,
   };
 }

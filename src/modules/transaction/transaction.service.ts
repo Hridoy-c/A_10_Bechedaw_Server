@@ -5,6 +5,7 @@ import type Stripe from 'stripe';
 import { db } from '../../config/db.ts';
 import { ServiceError } from '../../lib/admin-helpers.ts';
 import { getStripe } from '../../lib/stripe.ts';
+import { notifyOrderRefunded } from '../notification/notification.events.ts';
 
 const payments = () => db.collection('payments');
 const orders = () => db.collection('order');
@@ -815,6 +816,11 @@ export async function refundTransaction(
           500,
         );
       }
+    }
+
+    const refundedOrder = await orders().findOne({ _id: orderId });
+    if (refundedOrder) {
+      await notifyOrderRefunded(refundedOrder, 'admin');
     }
 
     return {

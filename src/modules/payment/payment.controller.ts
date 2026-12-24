@@ -3,12 +3,32 @@ import { handle } from '../../lib/admin-helpers.ts';
 import { getStripe } from '../../lib/stripe.ts';
 import { getAuthenticatedUser } from '../../middleware/require-auth.ts';
 import { createCheckoutSession, handleStripeEvent } from './payment.service.ts';
+import {
+  getBuyerPaymentReceipt,
+  listBuyerPayments,
+} from './payment.history.service.ts';
 
 /** POST /api/payments/checkout-session */
 export const checkoutSessionHandler = handle('Could not start checkout.', (req, res) => {
   const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
   return createCheckoutSession(getAuthenticatedUser(res), body);
 });
+
+/** GET /api/payments/my */
+export const listMyPaymentsHandler = handle(
+  'Could not load your payment history.',
+  (_req, res) => listBuyerPayments(getAuthenticatedUser(res).id, _req.query),
+);
+
+/** GET /api/payments/my/:orderId/receipt */
+export const getMyReceiptHandler = handle(
+  'Could not load this receipt.',
+  (req, res) =>
+    getBuyerPaymentReceipt(
+      getAuthenticatedUser(res).id,
+      String(req.params.orderId ?? ''),
+    ),
+);
 
 /** POST /api/payments/webhook  (raw body, no JWT: Stripe signs the request) */
 export async function stripeWebhookHandler(req: Request, res: Response) {

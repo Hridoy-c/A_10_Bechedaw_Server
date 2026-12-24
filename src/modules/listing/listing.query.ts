@@ -114,8 +114,12 @@ export function confirmedOrderFilter(listingId: string): Document {
  * must return to pending admin review; featured status is cleared as well.
  */
 export function sellerEditReviewPatch(currentStatus: string): Document {
-  if (currentStatus === 'approved' || currentStatus === 'rejected') {
-    return { status: 'pending', isFeatured: false };
+  if (currentStatus === 'approved') {
+    return { status: 'pending', isFeatured: false, rejectionReason: null };
+  }
+
+  if (currentStatus === 'rejected') {
+    return { status: 'pending', isFeatured: false, rejectionReason: null };
   }
 
   return {};

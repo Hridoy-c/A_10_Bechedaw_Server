@@ -7,9 +7,9 @@ import express, {
 } from 'express';
 import cors from 'cors';
 import router from './routes/index.ts';
+import { pingDatabase } from './config/db.ts';
 import { stripeWebhookHandler } from './modules/payment/payment.controller.ts';
 import { aiRouter } from './modules/ai/ai.routes.ts';
-import { optionalAuth } from './middleware/require-auth.ts';
 
 const app: Express = express();
 
@@ -58,6 +58,20 @@ const IMAGE_ROUTES = [
 app.use((req, res, next) =>
   IMAGE_ROUTES.some((r) => r.test(req.path)) ? bigJson(req, res, next) : smallJson(req, res, next),
 );
+
+// Liveness never depends on the database. Readiness reports 503 when Mongo is
+// unavailable so deployments do not receive traffic before storage is ready.
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.status(200).json({ status: 'ok' });
+});
+
+app.get('/api/ready', async (_req: Request, res: Response) => {
+  const ready = await pingDatabase();
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'ready' : 'not_ready',
+    database: ready ? 'connected' : 'unavailable',
+  });
+});
 
 // AI routes first so the general /api router can't swallow them.
 app.use('/api/ai', aiRouter);

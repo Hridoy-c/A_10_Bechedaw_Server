@@ -19,6 +19,7 @@ export type ListingView = {
   location: string;
   images: string[];
   status: ListingStatus;
+  rejectionReason: string | null;
   views: number;
   createdAt: unknown;
   updatedAt: unknown;

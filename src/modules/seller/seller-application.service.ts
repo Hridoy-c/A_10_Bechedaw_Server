@@ -16,6 +16,7 @@ import {
   sellerApplicationOwnerFilter,
   validateSellerApplicationInput,
 } from './seller-application.logic.ts';
+import { notifyUser } from '../notification/notification.service.ts';
 
 const USER_FIELDS = {
   name: 1,
@@ -185,9 +186,10 @@ export async function createSellerApplication(
   };
 
   let previous: WithId<Document> | null = existing ?? null;
+  let result: { application: ReturnType<typeof serializeApplication> };
 
   try {
-    return await withConsistentWrites(async (session) => {
+    result = await withConsistentWrites(async (session) => {
       await sellerApplications().replaceOne(
         owner,
         application,
@@ -228,6 +230,16 @@ export async function createSellerApplication(
     }
     throw error;
   }
+
+  await notifyUser({
+    userId: String(user._id),
+    type: 'seller_application_submitted',
+    title: 'Seller application received',
+    message: 'Your seller application was submitted and is waiting for admin review.',
+    href: '/dashboard/seller/application-status',
+  });
+
+  return result;
 }
 
 /** GET /api/seller/application-status */

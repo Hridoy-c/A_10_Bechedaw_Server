@@ -125,14 +125,16 @@ describe('seller listing ownership and resubmission', () => {
     );
   });
 
-  it('sends approved and rejected edits back to pending and clears featured', () => {
+  it('sends approved and rejected edits back to pending, clears featured and the rejection reason', () => {
     assert.deepEqual(sellerEditReviewPatch('rejected'), {
       status: 'pending',
       isFeatured: false,
+      rejectionReason: null,
     });
     assert.deepEqual(sellerEditReviewPatch('approved'), {
       status: 'pending',
       isFeatured: false,
+      rejectionReason: null,
     });
     assert.deepEqual(sellerEditReviewPatch('pending'), {});
     assert.deepEqual(sellerEditReviewPatch('sold'), {});

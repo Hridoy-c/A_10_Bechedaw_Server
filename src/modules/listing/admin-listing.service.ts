@@ -12,6 +12,11 @@ import {
   str,
   toObjectId,
 } from '../../lib/admin-helpers.ts';
+import { notifyListingReviewed } from '../notification/notification.events.ts';
+import {
+  buildAdminListingModerationPatch,
+  storedRejectionReason,
+} from './listing.moderation.logic.ts';
 
 const listings = () => db.collection('listing');
 const users = () => db.collection('user');
@@ -41,6 +46,7 @@ function toListing(doc: Document) {
     location: String(doc.location ?? ''),
     sellerId: String(doc.sellerId ?? ''),
     status: String(doc.status ?? 'pending'),
+    rejectionReason: storedRejectionReason(doc.rejectionReason),
     isFeatured: Boolean(doc.isFeatured),
     views: Number(doc.views ?? 0),
     createdAt: doc.createdAt ?? null,
@@ -143,19 +149,18 @@ export async function updateAdminListing(
 ) {
   const current = await findListing(id);
   const patch: Document = {};
+  let notifyStatus: 'approved' | 'rejected' | undefined;
 
-  if (body.status !== undefined) {
-    const status = oneOf(body.status, STATUSES, 'status');
+  if (body.status !== undefined || body.rejectionReason !== undefined) {
+    const moderation = buildAdminListingModerationPatch({
+      currentStatus: String(current.status ?? 'pending'),
+      currentRejectionReason: current.rejectionReason,
+      status: body.status,
+      rejectionReason: body.rejectionReason,
+    });
 
-    if (!status) {
-      throw new ServiceError('Invalid listing status.', 400);
-    }
-
-    if (current.status === 'sold' && status !== 'sold') {
-      throw new ServiceError('Sold listings cannot be reopened.', 409);
-    }
-
-    patch.status = status;
+    Object.assign(patch, moderation.patch);
+    notifyStatus = moderation.notifyStatus;
   }
 
   if (body.isFeatured !== undefined) {
@@ -178,6 +183,16 @@ export async function updateAdminListing(
   );
 
   const updated = await findListing(id);
+
+  if (notifyStatus) {
+    await notifyListingReviewed(
+      String(current.sellerId ?? ''),
+      id,
+      String(updated.title ?? current.title ?? 'Listing'),
+      notifyStatus,
+      storedRejectionReason(updated.rejectionReason),
+    );
+  }
 
   return { listing: await attachSeller(updated) };
 }

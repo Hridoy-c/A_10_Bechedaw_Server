@@ -16,6 +16,11 @@ import {
   getListingSnapshot,
   isBannedAccount,
 } from './payment.logic.ts';
+import {
+  notifyOrderCancelled,
+  notifyOrderPaid,
+  notifyOrderRefunded,
+} from '../notification/notification.events.ts';
 
 const orders = () => db.collection('order');
 const listings = () => db.collection('listing');
@@ -364,6 +369,7 @@ export async function markPaid(
     }
 
     await syncPayment(orderId);
+    await notifyOrderPaid(order);
     return;
   }
 
@@ -381,6 +387,7 @@ export async function markPaid(
     );
 
     await syncRefundedPayment(orderId);
+    await notifyOrderRefunded(order, 'stripe');
     return;
   }
 
@@ -599,6 +606,7 @@ export async function markPaid(
       }
 
       await syncRefundedPayment(orderId);
+      await notifyOrderRefunded(order, 'duplicate_listing');
       return;
     } catch (error) {
       // Release our processing lock so Stripe can retry safely.
@@ -659,6 +667,7 @@ export async function markPaid(
 
     if (latestOrder?.paymentStatus === 'paid') {
       await syncPayment(orderId);
+      await notifyOrderPaid(latestOrder);
       return;
     }
 
@@ -721,6 +730,7 @@ export async function markPaid(
    * synchronize the payment record through the paid-order branch.
    */
   await syncPayment(orderId);
+  await notifyOrderPaid(order);
 }
 
 /**
@@ -753,6 +763,12 @@ export async function markCancelled(
 
   if (result.matchedCount > 0) {
     await recordFailedPayment(session);
+    const cancelled = await orders().findOne({
+      stripeSessionId: session.id,
+    });
+    if (cancelled) {
+      await notifyOrderCancelled(cancelled);
+    }
   }
 }
 
@@ -856,6 +872,7 @@ export async function markRefundedFromCharge(
 
   if (latestOrder?.status === 'refunded') {
     await syncRefundedPayment(orderId);
+    await notifyOrderRefunded(latestOrder, 'stripe');
   }
 }
 

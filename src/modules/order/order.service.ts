@@ -15,6 +15,11 @@ import {
 } from '../../lib/admin-helpers.ts';
 
 import { syncCheckoutSession } from '../payment/payment.service.ts';
+import {
+  notifyOrderConfirmed,
+  notifyOrderDelivered,
+  notifyOrderShipped,
+} from '../notification/notification.events.ts';
 import { formatReview, reviews } from '../review/review.service.ts';
 import {
   adminOrderStatsPipeline,
@@ -155,10 +160,7 @@ export async function listMyOrders(
 
   await syncPendingOrders(owner);
 
-  const filter: Document = {
-    ...owner,
-    ...visiblePaidOrdersFilter(),
-  };
+const filter: Document = { $and: [owner, visiblePaidOrdersFilter()] };
 
   const [docs, total] = await Promise.all([
     orders()
@@ -202,11 +204,11 @@ export async function listMyOrders(
 export async function getMyOrder(userId: string, orderIdText: string) {
   const orderId = toObjectId(orderIdText);
 
-  const filter: Document = {
-    _id: orderId,
-    ...ownerFilter(userId, ['buyerId', 'userId']),
-    ...visiblePaidOrdersFilter(),
-  };
+  const filter: Document = { $and: [
+  { _id: orderId },
+  ownerFilter(userId, ['buyerId', 'userId']),
+  visiblePaidOrdersFilter(),
+] };
 
   const doc = await orders().findOne(filter);
   if (!doc) {
@@ -244,11 +246,9 @@ export async function listMySales(
 
   await syncPendingOrders(owner);
 
-  const filter: Document = {
-    ...owner,
-    ...visiblePaidOrdersFilter(),
-    ...(status ? { status } : {}),
-  };
+  const filter: Document = { $and: [
+  owner, visiblePaidOrdersFilter(), ...(status ? [{ status }] : []),
+] };
 
   const [docs, total] = await Promise.all([
     orders()
@@ -344,6 +344,8 @@ export async function confirmOrderBySeller(
     throw new ServiceError('Order not found.', 404);
   }
 
+  await notifyOrderConfirmed(updated);
+
   return {
     order: toOrder(updated),
   };
@@ -413,6 +415,8 @@ export async function shipOrderBySeller(
   if (!updated) {
     throw new ServiceError('Order not found.', 404);
   }
+
+  await notifyOrderShipped(updated);
 
   return { order: toOrder(updated) };
 }
@@ -486,6 +490,8 @@ export async function confirmDeliveryByBuyer(
     throw new ServiceError('Order not found.', 404);
   }
 
+  await notifyOrderDelivered(updated, 'seller', 'buyer');
+
   return { order: toOrder(updated) };
 }
 
@@ -553,6 +559,11 @@ export async function deliverOrderByAdmin(orderIdText: string) {
   if (!updated) {
     throw new ServiceError('Order not found.', 404);
   }
+
+  await Promise.all([
+    notifyOrderDelivered(updated, 'buyer', 'admin'),
+    notifyOrderDelivered(updated, 'seller', 'admin'),
+  ]);
 
   return { order: toOrder(updated) };
 }

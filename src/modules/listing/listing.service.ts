@@ -14,10 +14,14 @@ import {
 } from '../../lib/admin-helpers.ts';
 import { normalizeImages } from '../../lib/image-upload.ts';
 import {
+  notifyListingSubmitted,
+} from '../notification/notification.events.ts';
+import {
   confirmedOrderFilter,
   ownedListingFilter,
   sellerEditReviewPatch,
 } from './listing.query.ts';
+import { storedRejectionReason } from './listing.moderation.logic.ts';
 import {
   LISTING_CONDITIONS,
   LISTING_SORTS,
@@ -130,6 +134,7 @@ function toListing(doc: WithId<Document>): ListingView {
     status: (LISTING_STATUSES as readonly string[]).includes(status)
       ? (status as ListingStatus)
       : 'pending',
+    rejectionReason: storedRejectionReason(doc.rejectionReason),
     views: Number(doc.views ?? 0),
     createdAt: doc.createdAt ?? null,
     updatedAt: doc.updatedAt ?? null,
@@ -260,12 +265,14 @@ export async function createListing(
     location,
     images,
     status: 'pending',
+    rejectionReason: null,
     views: 0,
     createdAt: now,
     updatedAt: now,
   };
 
   await listings().insertOne(doc);
+  await notifyListingSubmitted(userId, String(doc._id), title);
 
   return {
     listing: toListing(doc as WithId<Document>),
@@ -339,7 +346,9 @@ export async function updateListing(
   }
 
   // Approved and rejected listings must be reviewed again after seller edits.
-  Object.assign(patch, sellerEditReviewPatch(String(current.status ?? 'pending')));
+  const previousStatus = String(current.status ?? 'pending');
+  const reviewPatch = sellerEditReviewPatch(previousStatus);
+  Object.assign(patch, reviewPatch);
 
   await listings().updateOne(
     { _id: current._id },
@@ -350,6 +359,14 @@ export async function updateListing(
       },
     },
   );
+
+  if (reviewPatch.status === 'pending') {
+    await notifyListingSubmitted(
+      userId,
+      id,
+      String(patch.title ?? current.title ?? 'Listing'),
+    );
+  }
 
   return getListing(userId, id);
 }

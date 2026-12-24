@@ -1,11 +1,20 @@
 import { Router } from 'express';
 import { requireAuth } from '../../middleware/require-auth.ts';
 import { rateLimit } from '../../middleware/rate-limit.ts';
-import { checkoutSessionHandler } from './payment.controller.ts';
+import {
+  checkoutSessionHandler,
+  getMyReceiptHandler,
+  listMyPaymentsHandler,
+} from './payment.controller.ts';
 
 export const paymentRouter = Router();
 
 // Mounted at /api/payments. The webhook is registered in app.ts (needs the raw body).
+
+// Buyer-owned paid payment history and receipt summaries.
+paymentRouter.get('/my', requireAuth, listMyPaymentsHandler);
+paymentRouter.get('/my/:orderId/receipt', requireAuth, getMyReceiptHandler);
+
 paymentRouter.post(
   '/checkout-session',
   requireAuth,

@@ -10,6 +10,7 @@ import {
   sellerApplications,
   updateApplicationAfterAction,
 } from "./seller-application.service.ts";
+import { notifySellerApplicationAction } from "../notification/notification.events.ts";
 
 export type SellerAction =
   | "approve"
@@ -394,6 +395,17 @@ export async function applySellerAction(
     await restoreUser(doc, userPatch);
     await restoreApplication(previousApplication, String(doc._id));
     throw error;
+  }
+
+  if (
+    action === "approve" ||
+    action === "reject" ||
+    action === "suspend" ||
+    action === "reactivate" ||
+    action === "unsuspend" ||
+    action === "reconsider"
+  ) {
+    await notifySellerApplicationAction(String(doc._id), action, reason);
   }
 
   return sellerWithApplication(await findSeller(id));

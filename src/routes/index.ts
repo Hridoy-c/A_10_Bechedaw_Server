@@ -12,6 +12,7 @@ import { reviewRouter } from '../modules/review/review.routes.ts';
 import { overviewRouter } from '../modules/overview/overview.routes.ts';
 import { homeRouter } from '../modules/home/home.routes.ts';
 import { contactRouter } from '../modules/contact/contact.routes.ts';
+import { notificationRouter } from '../modules/notification/notification.routes.ts';
 
 const router = Router();
 
@@ -28,5 +29,6 @@ router.use('/reviews', reviewRouter);
 router.use('/overview', overviewRouter);
 router.use('/public/home', homeRouter);
 router.use('/public/contact', contactRouter);
+router.use('/notifications', notificationRouter);
 
 export default router;

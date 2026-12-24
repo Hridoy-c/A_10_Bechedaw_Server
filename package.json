@@ -13,7 +13,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test src/modules/order/order.query.test.ts src/modules/payment/payment.logic.test.ts src/modules/overview/overview.query.test.ts src/modules/listing/listing.query.test.ts src/modules/seller/seller-application.logic.test.ts src/lib/authorization.test.ts"
+    "test": "node --import tsx --test src/modules/order/order.query.test.ts src/modules/payment/payment.logic.test.ts src/modules/overview/overview.query.test.ts src/modules/listing/listing.query.test.ts src/modules/seller/seller-application.logic.test.ts src/lib/authorization.test.ts src/config/env.test.ts src/modules/notification/notification.logic.test.ts src/modules/listing/listing.moderation.logic.test.ts src/modules/payment/payment.history.logic.test.ts src/modules/ai/ai.logic.test.ts"
   },
   "dependencies": {
     "cloudinary": "^2.12.0",
