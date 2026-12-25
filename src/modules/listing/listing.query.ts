@@ -89,22 +89,33 @@ export function confirmedOrderFilter(listingId: string): Document {
   const ids = { $in: [listingId, objectId] };
 
   return {
-    status: {
-      $in: [
-        'paid',
-        'confirmed',
-        'completed',
-        'processing',
-        'shipped',
-        'delivered',
-      ],
-    },
-    $or: [
-      { listingId: ids },
-      { 'items.listingId': ids },
-      { 'item.listingId': ids },
-      { listing: ids },
-      { 'items.listing': ids },
+    $and: [
+      {
+        $or: [
+          {
+            status: {
+              $in: [
+                'paid',
+                'confirmed',
+                'completed',
+                'processing',
+                'shipped',
+                'delivered',
+              ],
+            },
+          },
+          { status: 'pending', paymentStatus: 'paid' },
+        ],
+      },
+      {
+        $or: [
+          { listingId: ids },
+          { 'items.listingId': ids },
+          { 'item.listingId': ids },
+          { listing: ids },
+          { 'items.listing': ids },
+        ],
+      },
     ],
   };
 }

@@ -144,8 +144,15 @@ describe('seller listing ownership and resubmission', () => {
 describe('existing order restrictions', () => {
   it('locks listings referenced by paid, active or completed orders', () => {
     const filter = confirmedOrderFilter(LISTING_ID);
+    const [statusClause, referenceClause] = filter.$and as Record<
+      string,
+      unknown
+    >[];
+    const statusBranches = statusClause.$or as Array<
+      Record<string, unknown>
+    >;
     const statuses = (
-      filter.status as { $in: string[] }
+      statusBranches[0].status as { $in: string[] }
     ).$in;
 
     for (const status of [
@@ -162,8 +169,13 @@ describe('existing order restrictions', () => {
       assert.equal(statuses.includes(status), false);
     }
 
+    assert.deepEqual(statusBranches[1], {
+      status: 'pending',
+      paymentStatus: 'paid',
+    });
+
     const ids = { $in: [LISTING_ID, new ObjectId(LISTING_ID)] };
-    assert.deepEqual(filter.$or, [
+    assert.deepEqual(referenceClause.$or, [
       { listingId: ids },
       { 'items.listingId': ids },
       { 'item.listingId': ids },
