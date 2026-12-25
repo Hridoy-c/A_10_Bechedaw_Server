@@ -1,5 +1,5 @@
-import { configureCloudinary } from './cloudinary.ts';
-import { ServiceError } from './admin-helpers.ts';
+import { ServiceError } from "./admin-helpers.js";
+import { configureCloudinary } from "./cloudinary.js";
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_IMAGES = 5;
@@ -12,26 +12,27 @@ type ParsedImage =
   | { kind: 'url'; url: string }
   | { kind: 'upload'; dataUrl: string; name: string };
 
-/** Checks the real file bytes, not just the data-URL header. */
-function matchesSignature(base64: string, type: string): boolean {
+/** Detects the real image format from file bytes, not just the data-URL header. */
+function detectImageType(base64: string): 'png' | 'jpeg' | 'webp' | 'gif' | null {
   // 32 base64 chars decode to 24 bytes, enough for every signature below.
   const head = Buffer.from(base64.slice(0, 32), 'base64');
   const ascii = (from: number, to: number) =>
     head.subarray(from, to).toString('ascii');
 
-  switch (type.toLowerCase()) {
-    case 'png':
-      return head[0] === 0x89 && ascii(1, 4) === 'PNG';
-    case 'jpg':
-    case 'jpeg':
-      return head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
-    case 'gif':
-      return ascii(0, 4) === 'GIF8';
-    case 'webp':
-      return ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP';
-    default:
-      return false;
+  if (head[0] === 0x89 && ascii(1, 4) === 'PNG') {
+    return 'png';
   }
+  if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
+    return 'jpeg';
+  }
+  if (ascii(0, 4) === 'GIF8') {
+    return 'gif';
+  }
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') {
+    return 'webp';
+  }
+
+  return null;
 }
 
 function parseImage(value: unknown, name: string, index: number): ParsedImage {
@@ -52,10 +53,11 @@ function parseImage(value: unknown, name: string, index: number): ParsedImage {
       throw new ServiceError(`Image ${index + 1} is not valid base64 image data.`, 400);
     }
 
-    // The file content must really be the type the header claims.
-    if (!matchesSignature(base64, data[1])) {
+    // Verify actual magic bytes and normalize MIME type in case the file extension mismatched.
+    const detectedType = detectImageType(base64);
+    if (!detectedType) {
       throw new ServiceError(
-        `Image ${index + 1} is not a real ${data[1].toUpperCase()} image.`,
+        `Image ${index + 1} is not a valid PNG, JPEG, WEBP, or GIF image.`,
         400,
       );
     }
@@ -70,7 +72,7 @@ function parseImage(value: unknown, name: string, index: number): ParsedImage {
 
     return {
       kind: 'upload',
-      dataUrl: text,
+      dataUrl: `data:image/${detectedType};base64,${base64}`,
       name: `${name}-${index + 1}`,
     };
   }
